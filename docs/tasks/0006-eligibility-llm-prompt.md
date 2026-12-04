@@ -36,7 +36,8 @@ from posting texts. The prompt must handle both.
 
 ## Allowed
 
-- `/Users/k/job-search/_support/prompt-session/eligibility_191.csv`: columns `id, text, label, note`. Private: never copy rows into the repo, tests, commits or traces pushed anywhere.
+- `/Users/k/job-search/_support/prompt-session/eligibility_191.csv`: columns `id, text, label, note`.
+  Private: never copy rows into the repo, tests, commits or traces pushed anywhere.
 - Repo code: `src/job_radar/llm/`, `src/job_radar/extract/` (the pattern to follow), collectors, `config.py`,
   `steps/`, `tests/llm_fakes.py`, `scripts/eval_extract.py`, `scripts/eval_eligibility.py` (report format).
 
@@ -44,7 +45,7 @@ from posting texts. The prompt must handle both.
 
 - `/Users/k/job-search/_support/eligibility_heldout*`, `eligibility_labels.csv` (use the sanitized copy),
   `_support/evals/`, anything else under `/Users/k/job-search/`.
-- `docs/decisions.md`, `docs/tasks/0003`–`0005`, `evals/eligibility_challenge.csv`,
+- `docs/decisions.md`, `agent-log.md`, `docs/tasks/0003`–`0005`, `evals/eligibility_challenge.csv`,
   `src/job_radar/eligibility/rules.py`, `tests/test_eligibility_rules.py`: they carry held-out error analysis
   or were written against it.
 - The database beyond what the LLM ledger writes: no `psql`, no hand-written SQL, no `docker exec`, no
@@ -52,6 +53,9 @@ from posting texts. The prompt must handle both.
 - Git history of the files above (`git log -p`, `git show`, `git diff` against other branches).
 
 If a needed fact seems to live in a forbidden file, stop and ask the owner.
+
+`docs/specs/week-2.md` (PR 8, step 2) still says the prompt is written on the 191, the 60 and the challenge set
+by an author who has seen all three. That plan is superseded by this card (decided 2026-11-23): 191 only.
 
 ## Deliverables
 

@@ -29,8 +29,8 @@ def test_without_a_key_the_chain_stops_after_the_rules(settings: Settings) -> No
     assert [s.name for s in build_chain(settings, None)] == ["eligibility_rules"]
 
 
-def test_with_an_llm_the_chain_gains_extract(settings: Settings) -> None:
+def test_with_an_llm_the_chain_gains_the_llm_steps(settings: Settings) -> None:
     llm = LLM(FakeProvider(), None)  # type: ignore[arg-type]
     chain = build_chain(settings, llm)
-    assert [s.name for s in chain] == ["eligibility_rules", "extract"]
-    assert chain[1].cost_estimate_usd > 0
+    assert [s.name for s in chain] == ["eligibility_rules", "eligibility_llm", "extract"]
+    assert chain[1].cost_estimate_usd > 0 and chain[2].cost_estimate_usd > 0

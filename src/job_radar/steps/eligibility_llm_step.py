@@ -7,13 +7,15 @@ and the LLM disagrees, the decision is `unclear` (a human looks). A seeded share
 shadow model, stored next to the primary verdict and never used for the decision; a shadow failure never
 fails the step.
 
-Input is `location_raw` only: that is what the frozen prompt was measured on (the fresh held-out batch).
+Input is `location_raw` only, cut at `LOCATION_CHARS` (far above any real field): that is what the frozen
+prompt was measured on (the fresh held-out batch).
 """
 
 from typing import Any
 
 from job_radar.eligibility.llm_prompt import (
     INSTRUCTIONS,
+    LOCATION_CHARS,
     PROMPT_SHA,
     PROMPT_VERSION,
     EligibilityVerdict,
@@ -25,22 +27,23 @@ from job_radar.llm.ledger import CallTags
 from job_radar.llm.pricing import estimate_tokens, estimate_usd
 from job_radar.models import StepRun, Vacancy
 from job_radar.steps.base import RunContext, StepInput, StepOutcome, input_hash
-from job_radar.steps.extract_step import FIELD_CHARS, in_shadow_sample
+from job_radar.steps.extract_step import in_shadow_sample
 
 DECISIVE = ("yes", "no")
 
 
 def decide(llm_label: str, rules_label: str) -> tuple[str, bool]:
-    """The decision policy. Returns (decision, vetoed)."""
+    """The decision policy. Returns (decision, vetoed): `vetoed` only when the veto changed the LLM's answer
+    (an LLM `unclear` against decisive rules stays `unclear` and is not a veto)."""
     if rules_label in DECISIVE and llm_label != rules_label:
-        return "unclear", True
+        return "unclear", llm_label != "unclear"
     return llm_label, False
 
 
 def worst_case_usd(*, model: str, shadow_model: str | None, max_output_tokens: int) -> float:
     """Reservation per run for the budget gate: two attempts on the primary and, if a shadow is configured
     at all, two on the shadow (the claim cannot tell which vacancies are sampled)."""
-    first = estimate_tokens(INSTRUCTIONS) + FIELD_CHARS // 2 + 200
+    first = estimate_tokens(INSTRUCTIONS) + LOCATION_CHARS // 2 + 200
     retry = first + max_output_tokens + 200
 
     def two_attempts(m: str) -> float:
@@ -99,11 +102,14 @@ class EligibilityLLMStep:
             else None
         )
         payload = {
-            "location_raw": vacancy.location_raw[:FIELD_CHARS],
+            "location_raw": vacancy.location_raw[:LOCATION_CHARS],
+            "location_truncated": len(vacancy.location_raw) > LOCATION_CHARS,
             "rules": {
                 "input_hash": upstream.input_hash,
+                "version": upstream.prompt_version,
                 "label": upstream.result["label"],
                 "rule": upstream.result["rule"],
+                "evidence": upstream.result.get("evidence"),
             },
             "model": self.model,
             "shadow_model": shadow,
@@ -154,7 +160,8 @@ class EligibilityLLMStep:
                 "decision": decision,
                 "vetoed_by_rules": vetoed,
                 "llm": _verdict(primary),
-                "rules": {"label": payload["rules"]["label"], "rule": payload["rules"]["rule"]},
+                "rules": payload["rules"],
+                "location_truncated": payload["location_truncated"],
                 "shadow": shadow,
             },
             cost_usd=cost,

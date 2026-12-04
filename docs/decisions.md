@@ -425,14 +425,25 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
 - **Chain:** `eligibility_rules → eligibility_llm → extract`. The LLM step takes the rules' done run as its
   upstream; the rules' input hash and verdict are part of its input, so a rules change re-decides. An extract
   failure no longer delays the decision; an `eligibility_llm` failure holds up extract for that vacancy
-  (tested). Existing extract results stay: rows whose upstream changes are left alone by reconcile.
-- **Result:** `decision` (the policy's answer), `vetoed_by_rules`, the LLM verdict (label, evidence, reason,
-  model, calls, invalid outputs, cost), the rules' label and rule, and the shadow's verdict or error. Policy as
+  (tested). Deploy over the old chain (tested): a done extract stays done and is not billed again; a pending
+  one waits for the decision. If a drain claims such a pending extract first, it is marked
+  `skipped/superseded` and revived by the next reconcile, so `steps status` can briefly show superseded
+  extract rows; no result is lost. Baseline vacancies stay out until `job-radar backfill`.
+- **Result:** `decision` (the policy's answer); `vetoed_by_rules`, true only when the veto changed the LLM's
+  answer (an LLM `unclear` against decisive rules is not a veto); the LLM verdict (label, evidence, reason,
+  model, calls, invalid outputs, cost); the rules' run as it was used (input hash, version, label, rule,
+  evidence); `location_truncated`; the shadow's verdict or error. Evidence, reason and errors are model or
+  provider text: PR 9 shows them as plain text.
+- **Input length:** `location_raw` up to `LOCATION_CHARS` = 8000 characters, the same cut in the step and the
+  eval script. The first version cut at extract's 500 (found by the review): 547 live Himalayas vacancies name
+  Serbia only after character 500, so the model would have seen a list without Serbia, and the rules' veto
+  would have turned that into human load. The longest live field is 3 433 characters, the longest held-out
+  row 3 387, so the measured numbers stand for the shipped step. Policy as
   in the entry above; `gpt-6.1-sol` shadow on a seeded 10% (salt separate from extract's), never decides,
   a shadow failure never fails the step (tested).
 - **Invalid output:** a `yes`/`no` without evidence, or evidence that is not an exact span of the input →
-  one retry with the problem attached → `failed`/permanent (tested). The vacancy then has no decision; PR 9
-  shows such rows to the owner rather than guessing.
+  one retry with the problem attached → `failed`/permanent (tested). The vacancy then has no decision and,
+  the chain being linear, no later row: PR 9 has to find such vacancies itself (docs/tasks/0010).
 - **Departures from the spec, both to keep what was measured:**
   - Input is `location_raw` only, not `location_raw` + extract's location quote: the frozen prompt was scored
     on location fields alone, and many ATS fields say only "Remote" while the posting text says more. Adding the
@@ -440,6 +451,12 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
   - The owner profile is in the prompt text (Belgrade, Russian passport, will not move), not read from
     `$PRIVATE_DIR/profile.md`: the frozen prompt has it inline, and the same facts are already public in the
     labeling rules above. Moving it to a file is part of 0009.
+- **Freeze gate (eval script), hardened after the review:** a file is held out if its real path (symlinks
+  resolved) is named like one in any case or spelling, or has a sidecar `.meta`; a repeated `.meta` key is an
+  error; the run's model must be among `prompt_models` and its effort equal `prompt_reasoning_effort` when the
+  `.meta` records them. A renamed copy without its `.meta` still passes: the gate guards against mistakes.
+  `PROMPT_SHA` is pinned in a test, and a test shows it changes with the instructions, the schema and the
+  message template.
 - **Injection fixtures:** `evals/eligibility_injection.csv`, 8 synthetic wordings that try to flip the verdict
   (instructions in English and Russian, a forged closing marker, a pasted JSON answer, "debug mode"). luna and
   sol: 8/8 correct, valid on the first attempt ($0.008). Known limit, pinned by a test: a text can plant the

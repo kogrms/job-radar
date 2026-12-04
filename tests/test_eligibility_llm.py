@@ -16,7 +16,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from job_radar.eligibility import llm_prompt
 from job_radar.eligibility.llm_prompt import (
+    LOCATION_CHARS,
     PROMPT_SHA,
     EligibilityVerdict,
     evidence_check,
@@ -25,6 +27,7 @@ from job_radar.eligibility.llm_prompt import (
 from job_radar.llm.client import LLM
 from job_radar.llm.ledger import CallTags, Ledger
 from job_radar.llm.openai_provider import text_format_for
+from job_radar.llm.pricing import estimate_tokens, estimate_usd
 from job_radar.llm.provider import RawCompletion, Usage
 from tests.llm_fakes import FakeProvider, Request, answer
 
@@ -148,6 +151,7 @@ def test_text_cannot_close_its_own_block() -> None:
         (verdict("yes", "Belgrade Serbia"), False),  # not an exact span
         (verdict("yes", "belgrade, serbia"), False),  # case changed
         (verdict("unclear", "  "), False),  # blank
+        (verdict("unclear", " "), False),  # blank, and a span of the text: still refused
         (verdict("yes", None), False),  # a yes must cite its span
         (verdict("no", None), False),
     ],
@@ -215,6 +219,102 @@ async def test_heldout_is_scored_whole(tmp_path: Path) -> None:
     for extra in (("--split", "dev"), ("--limit", "1")):
         assert await ev.run(args_for(path, *extra), LLM(provider, MemoryLedger())) == 1
     assert provider.requests == []
+
+
+def test_the_frozen_sha_is_pinned() -> None:
+    """The held-out numbers in decisions.md (2026-12-04) belong to this sha. If this fails, the prompt, its
+    schema or its message template changed: that is a new prompt, and it needs a new fresh batch."""
+    assert PROMPT_SHA == "50c487cbc8ac"
+
+
+@pytest.mark.parametrize("part", ["INSTRUCTIONS", "schema", "template"])
+def test_the_sha_covers_every_part_the_model_sees(part: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if part == "INSTRUCTIONS":
+        monkeypatch.setattr(llm_prompt, "INSTRUCTIONS", llm_prompt.INSTRUCTIONS + " ")
+    elif part == "schema":
+        schema = EligibilityVerdict.model_json_schema()
+        schema["properties"]["reason"]["description"] += "!"
+        monkeypatch.setattr(EligibilityVerdict, "model_json_schema", classmethod(lambda cls: schema))
+    else:
+        monkeypatch.setattr(llm_prompt, "render_location", lambda text: f"<{text}>")
+    assert llm_prompt._prompt_sha() != PROMPT_SHA
+
+
+@pytest.mark.parametrize(
+    ("meta", "why"),
+    [
+        (f"prompt_sha=000000000000\nprompt_sha={PROMPT_SHA}\n", "twice"),  # which one counts?
+        (f"prompt_sha={PROMPT_SHA[:3]}\n", "the current prompt is"),  # a prefix is not the sha
+        (f"prompt_sha={PROMPT_SHA}\nprompt_models=gpt-6.1-sol\n", "froze models"),
+        (f"prompt_sha={PROMPT_SHA}\nprompt_reasoning_effort=medium\n", "reasoning effort"),
+    ],
+)
+async def test_freeze_gate_refuses_a_meta_that_does_not_match_the_run(
+    tmp_path: Path, meta: str, why: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    provider = FakeProvider(default=echo("no"))
+    path = heldout(tmp_path, meta)
+    assert await ev.run(args_for(path, "--reasoning-effort", "low"), LLM(provider, MemoryLedger())) == 1
+    assert provider.requests == [] and why in capsys.readouterr().err
+
+
+async def test_freeze_gate_accepts_the_frozen_model_and_effort(tmp_path: Path) -> None:
+    provider = FakeProvider(default=echo("no"))
+    meta = f"prompt_sha={PROMPT_SHA}\nprompt_models=gpt-6-luna,gpt-6.1-sol\nprompt_reasoning_effort=low\n"
+    path = heldout(tmp_path, meta)
+    assert await ev.run(args_for(path, "--reasoning-effort", "low"), LLM(provider, MemoryLedger())) == 0
+
+
+@pytest.mark.parametrize(
+    "name", ["Eligibility_HeldOut.csv", "held_out.csv", "held-out.csv", "link.csv", "renamed.csv"]
+)
+async def test_a_heldout_file_is_recognised_whatever_its_name_or_link(tmp_path: Path, name: str) -> None:
+    """Gated by name in any case or spelling (no `.meta` beside these copies), by a symlink's target, or by
+    a sidecar `.meta` whatever the name."""
+    real = heldout(tmp_path, "rules_sha256=abc\n")  # frozen for no prompt
+    path = tmp_path / name
+    if name == "link.csv":
+        path.symlink_to(real)
+    else:
+        path.write_bytes(real.read_bytes())
+    if name == "renamed.csv":
+        path.with_suffix(".meta").write_text("rules_sha256=abc\n")
+    provider = FakeProvider(default=echo("no"))
+    assert await ev.run(args_for(path), LLM(provider, MemoryLedger())) == 1
+    assert await ev.run(args_for(path, "--split", "dev"), LLM(provider, MemoryLedger())) == 1
+    assert provider.requests == []
+
+
+def test_labels_are_normalised_and_long_texts_cut_like_the_step(tmp_path: Path) -> None:
+    path = tmp_path / "set.csv"
+    long_text = "x" * (LOCATION_CHARS + 50)
+    path.write_text(f"id,text,label\n1,Belgrade,  Yes \n2,{long_text},NO\n", encoding="utf-8")
+    rows, skipped = ev.load_rows(path)
+    assert [r.label for r in rows] == ["yes", "no"] and not skipped
+    assert len(rows[1].text) == LOCATION_CHARS
+
+
+def test_eval_worst_case_is_two_attempts_at_max_output() -> None:
+    row = ev.Row("1", "Berlin, Germany", "no", 1)
+    _, worst = ev.row_estimates(row, "gpt-6-luna")
+    one = estimate_usd(
+        "gpt-6-luna",
+        input_tokens=estimate_tokens(llm_prompt.INSTRUCTIONS) + estimate_tokens(render_location(row.text)),
+        output_tokens=ev.MAX_OUTPUT_TOKENS,
+    )
+    assert worst > 2 * one
+
+
+async def test_the_budget_waits_for_rows_in_flight_instead_of_skipping() -> None:
+    budget = ev.Budget(0.10)
+    assert await budget.reserve(0.06)
+    second = asyncio.ensure_future(budget.reserve(0.06))  # does not fit while the first is reserved
+    await asyncio.sleep(0.01)
+    assert not second.done()
+    await budget.settle(0.06, 0.01)  # the first cost little: now the second fits
+    assert await asyncio.wait_for(second, 1) is True
+    await budget.settle(0.06, 0.01)
+    assert await budget.reserve(0.5) is False and budget.stopped == 1  # never fits, nothing in flight
 
 
 # -- cost cap ------------------------------------------------------------------------------------------------

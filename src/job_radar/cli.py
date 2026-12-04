@@ -8,9 +8,7 @@ from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
 from job_radar.llm.ledger import Ledger
 from job_radar.steps import ops
-from job_radar.steps.chain import STEP_NAMES
-from job_radar.steps.eligibility_llm_step import worst_case_usd as eligibility_worst_case_usd
-from job_radar.steps.extract_step import worst_case_usd
+from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -64,18 +62,7 @@ async def _run(args: argparse.Namespace) -> int:
             verb = "would release" if args.dry_run else "released"
             print(f"{verb} {n} baseline rows of {args.step}")
             # Every released row flows on into the LLM steps (eligibility_llm, then extract).
-            per_run = worst_case_usd(
-                model=settings.extract_model,
-                shadow_model=settings.extract_shadow_model if settings.extract_shadow_rate > 0 else None,
-                max_output_tokens=settings.extract_max_output_tokens,
-                max_text_chars=settings.extract_max_text_chars,
-            ) + eligibility_worst_case_usd(
-                model=settings.eligibility_model,
-                shadow_model=(
-                    settings.eligibility_shadow_model if settings.eligibility_shadow_rate > 0 else None
-                ),
-                max_output_tokens=settings.eligibility_max_output_tokens,
-            )
+            per_run = llm_worst_case_per_vacancy_usd(settings)
             print(
                 f"downstream LLM cost: worst case ${n * per_run:.2f} (real runs cost a small fraction);"
                 f" spend is held to ${settings.llm_daily_cap_usd:.2f} a day by the budget gate"

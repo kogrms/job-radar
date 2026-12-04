@@ -16,6 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 PROMPT_VERSION = "eligibility-v1"
 
+# The longest location text the classifier sees. Himalayas country lists run to ~3 400 characters and may name
+# Serbia anywhere in them; the held-out sets were scored whole (longest 3 387). The step and the eval script
+# both cut here, so production sees what was measured. Not part of PROMPT_SHA: the cut text is in the step
+# input, so changing it re-runs the step anyway.
+LOCATION_CHARS = 8000
+
 EligibilityLabel = Literal["yes", "no", "unclear"]
 
 

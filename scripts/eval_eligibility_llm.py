@@ -10,8 +10,10 @@ the repo. Prints the report of scripts/eval_eligibility.py (confusion matrix, th
 unclear rate, weighted by `n_postings` when present) plus validity and cost. `--errors` prints every
 disagreement with its text (local only); `--out` writes per-row predictions to a path outside the repo.
 
-Freeze gate: a file whose name contains "heldout" is refused unless its sidecar `.meta` has a line
-`prompt_sha=<PROMPT_SHA>` equal to the current prompt's. That line is written once, at freeze time, by the
+Freeze gate: a held-out file (named like one in any case or spelling, symlinks resolved, or with a sidecar
+`.meta`) is refused unless that `.meta` has one line `prompt_sha=<PROMPT_SHA>` equal to the current prompt's,
+and, when it records them, the run's model is among `prompt_models` and its effort is
+`prompt_reasoning_effort`. That line is written once, at freeze time, by the
 orchestrating session; any later prompt edit changes the sha and locks the held-out sets again.
 
 Split: `--split dev|val` takes a fixed, seeded part of the file (seed 20261204, the first 130 shuffled rows
@@ -27,6 +29,7 @@ import asyncio
 import csv
 import json
 import random
+import re
 import sys
 from collections import Counter
 from collections.abc import Iterable
@@ -36,6 +39,7 @@ from typing import Any
 
 from job_radar.eligibility.llm_prompt import (
     INSTRUCTIONS,
+    LOCATION_CHARS,
     PROMPT_SHA,
     PROMPT_VERSION,
     EligibilityVerdict,
@@ -86,21 +90,60 @@ class Prediction:
 # -- inputs --------------------------------------------------------------------------------------------------
 
 
-def check_freeze(path: Path, prompt_sha: str = PROMPT_SHA) -> str:
-    """Raise GateError for a held-out file whose `.meta` does not name this prompt; else a status line."""
-    if "heldout" not in path.name:
+_HELDOUT_NAME = re.compile(r"held[\s_-]?out", re.IGNORECASE)
+
+
+def is_heldout(path: Path) -> bool:
+    """Held out if the real file (symlinks resolved) is named like one, in any case or spelling, or has
+    a sidecar `.meta` (only held-out batches get one). A renamed copy without its `.meta` is not caught:
+    the gate guards against mistakes, not against someone set on defeating it."""
+    real = path.resolve()
+    return any(_HELDOUT_NAME.search(p.name) or p.with_suffix(".meta").exists() for p in (path, real))
+
+
+def read_meta(meta: Path) -> dict[str, str]:
+    """`key=value` lines; a repeated key is an error (which of two shas would count?)."""
+    out: dict[str, str] = {}
+    for line in meta.read_text().splitlines():
+        if "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key in out:
+            raise GateError(f"{meta.name} names {key} twice: fix the file by hand, keep one")
+        out[key] = value
+    return out
+
+
+def check_freeze(
+    path: Path,
+    prompt_sha: str = PROMPT_SHA,
+    *,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> str:
+    """Raise GateError for a held-out file whose `.meta` does not name this prompt, or that froze other
+    models or another reasoning effort than the ones asked for; else a status line."""
+    if not is_heldout(path):
         return f"prompt {PROMPT_VERSION}:{prompt_sha} (not a held-out file, no freeze check)"
-    meta = path.with_suffix(".meta")
+    meta = path.resolve().with_suffix(".meta")
     if not meta.exists():
         raise GateError(f"{path.name} is held out and {meta.name} is missing: the prompt is not frozen")
-    frozen = dict(line.split("=", 1) for line in meta.read_text().splitlines() if "=" in line)
-    recorded = frozen.get("prompt_sha", "").strip()
+    frozen = read_meta(meta)
+    recorded = frozen.get("prompt_sha", "")
     if not recorded:
         raise GateError(f"{meta.name} has no prompt_sha= line: the prompt is not frozen for {path.name}")
     if recorded != prompt_sha:
         raise GateError(
             f"{meta.name} froze prompt_sha={recorded}, the current prompt is {prompt_sha}: refusing to score "
             "a held-out set with an unfrozen prompt"
+        )
+    models = [m.strip() for m in frozen.get("prompt_models", "").split(",") if m.strip()]
+    if model is not None and models and model not in models:
+        raise GateError(f"{meta.name} froze models {models}; {model} is not one of them")
+    effort = frozen.get("prompt_reasoning_effort")
+    if effort is not None and reasoning_effort != effort:
+        raise GateError(
+            f"{meta.name} froze reasoning effort {effort!r}; this run asks for {reasoning_effort!r}"
         )
     return f"prompt {PROMPT_VERSION}:{prompt_sha} FROZEN (matches {meta.name})"
 
@@ -128,7 +171,7 @@ def load_rows(path: Path) -> tuple[list[Row], Counter[str]]:
         rows.append(
             Row(
                 id=r.get("id") or str(i),
-                text=r["text"] or "",
+                text=(r["text"] or "")[:LOCATION_CHARS],  # the step's cut: score what production sees
                 label=label,
                 weight=weight,
                 note=r.get("note") or "",
@@ -367,8 +410,8 @@ def prepare(args: argparse.Namespace) -> tuple[list[Row], list[str]]:
     path: Path = args.file
     if not path.exists():
         raise GateError(f"{path} not found")
-    status = check_freeze(path)
-    if (args.split != "all" or args.limit is not None) and "heldout" in path.name:
+    status = check_freeze(path, model=args.model, reasoning_effort=args.reasoning_effort)
+    if (args.split != "all" or args.limit is not None) and is_heldout(path):
         raise GateError("held-out files are scored whole; --split and --limit are for the prompt-writing set")
     rows, skipped = load_rows(path)
     rows = split(rows, args.split)

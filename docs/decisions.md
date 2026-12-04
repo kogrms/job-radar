@@ -349,3 +349,31 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
   answer). The eval scores the 15 and reports the 31 as "not scorable" instead of counting them as misses.
 - **Defaults:** `gpt-6-luna` with reasoning effort `low` (its default is `medium`; extraction is narrow),
   shadow `gpt-6.1-sol` on 10%, max output 4000 tokens, text cut at 40 000 characters, $2/day cap.
+
+## 2026-11-23 — PR 8 step 1: a fresh eligibility batch, sampled before any prompt exists
+
+- **What:** `$PRIVATE_DIR/eligibility_heldout2.csv`, 80 distinct live `location_raw` wordings (seed 20261123;
+  `scripts/sample_heldout.py --n 80 --himalayas 30 --no-restrictions 2`), covering 393 open postings. Excluded:
+  every wording ever labeled (the 191 set, the held-out 60) and the synthetic challenge set. No predictions in
+  the file; the sampler prints counts only. The owner labeled it in chat (the orchestrating session showed the
+  wordings, so it is excluded from writing the prompt) by the 2026-11-11 rules before anything ran on it.
+  `.meta` holds the seed, the plan and the rules sha.
+- **Strata (docs/tasks/0004):** Himalayas 28 country-list wordings + both "No location restrictions listed"
+  wordings (2 distinct strings, but 258 open postings — they dominate per-posting numbers); ATS 50 in proportion
+  to each source's distinct wordings (Ashby 25, Greenhouse 15, Lever 9, Workable 1). The "Himalayas country list
+  without Serbia" group 0004 asked for does not exist in the live data: every collected Himalayas wording names
+  Serbia (the collector searches Himalayas with `country=RS`), so that stratum is empty, not skipped.
+- **Role of each set in PR 8:** this batch is the honest number for both classifiers (rules v2 were frozen
+  before it was drawn: sha in `.meta`). The held-out 60 is a second out-of-sample column for the LLM on one
+  condition: the prompt is written in a session that is given the 191 set and the labeling rules only, never the
+  60 or its error analysis. Residual risk: the orchestrating session has seen the 60; it does not pass them on.
+  The 191 set and the challenge set are reported as in-sample.
+- **Label review after the first rules run:** the frozen rules were scored once on the first-pass labels, then
+  the owner re-checked 9 rows whose labels contradicted the written rules or a near-identical row, and changed
+  6 (each marked `relabeled …` in `note`): two home-based-worldwide wordings unclear→yes, three country
+  lists without Serbia (one yes, two unclear)→no, and one "No location restrictions" no→yes. That last row was shown in chat
+  as a compressed time-zone range that hid which zones were listed; its zones include UTC+1/+2. The review was
+  triggered by consistency, but the rows were found next to the rules' disagreements, so it leans toward the
+  rules: every change agrees with the written labeling rules, and the first-pass numbers are kept below.
+  Rules v2 on the reviewed labels: 87.5% by wording (first pass 81.2%), 0 yes-for-no, 0 no-for-yes, 12/80 sent
+  to a human; by posting 31.8% (26.7%), 271/393 to a human — nearly all from "No location restrictions listed".

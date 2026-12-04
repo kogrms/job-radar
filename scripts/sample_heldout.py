@@ -1,12 +1,17 @@
 """Sample a held-out set of live location wordings for an honest eligibility evaluation.
 
 Usage: uv run python scripts/sample_heldout.py [--n 60] [--himalayas 15] [--seed 20261112]
-Writes $PRIVATE_DIR/eligibility_heldout.csv (never into the repo) and refuses to overwrite it: it will hold
-hand labels. Rows are distinct `location_raw` strings of open vacancies, stratified by source: a fixed number
-from Himalayas, the rest from ATS boards in proportion to each source's count of distinct wordings. Wordings
-already in eligibility_labels.csv are skipped. `n_postings` lets the evaluation weight a wording by how many
-open postings carry it. The sha256 of rules.py at sampling time goes in a sidecar file: the rules must not be
-edited between sampling and evaluation, or the number stops being held-out.
+       [--himalayas-no-serbia K] [--no-restrictions K] [--out eligibility_heldout2.csv]
+Writes $PRIVATE_DIR/<out> (never into the repo) and refuses to overwrite it: it will hold hand labels. Rows
+are distinct `location_raw` strings of open vacancies, stratified by source: a fixed number from Himalayas,
+the rest from ATS boards in proportion to each source's count of distinct wordings. Within the Himalayas
+share, `--himalayas-no-serbia` and `--no-restrictions` reserve rows for two groups a plain random draw missed
+(docs/tasks/0004): country lists without Serbia, and "No location restrictions listed" wordings. Wordings
+already labeled (eligibility_labels.csv, every eligibility_heldout*.csv) or in the synthetic challenge set
+are skipped. The CSV carries no predictions, and the script prints only counts, never wordings: nobody who
+writes a classifier should see the batch before it is frozen. `n_postings` lets the evaluation weight a
+wording by how many open postings carry it. The sha256 of rules.py at sampling time goes in a sidecar file:
+the rules must not be edited between sampling and evaluation, or the number stops being held-out.
 """
 
 import argparse
@@ -14,6 +19,7 @@ import asyncio
 import csv
 import hashlib
 import random
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -80,15 +86,29 @@ def _dedupe(by_source: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
     return out
 
 
+_SERBIA = re.compile(r"serbia|srbija|србија|сербия", re.IGNORECASE)
+_NO_RESTRICTIONS = re.compile(r"no location restrictions", re.IGNORECASE)
+
+
+def _himalayas_stratum(text: str) -> str:
+    if _NO_RESTRICTIONS.search(text):
+        return "no_restrictions"
+    return "himalayas_serbia" if _SERBIA.search(text) else "himalayas_no_serbia"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=60)
     ap.add_argument("--himalayas", type=int, default=15)
     ap.add_argument("--seed", type=int, default=20261112)
+    ap.add_argument("--himalayas-no-serbia", type=int, default=0)
+    ap.add_argument("--no-restrictions", type=int, default=0)
     ap.add_argument("--out", default="eligibility_heldout.csv", help="file name inside PRIVATE_DIR")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan and pool sizes, write nothing")
     args = ap.parse_args()
-    if not 0 <= args.himalayas <= args.n:
-        print("need 0 <= --himalayas <= --n", file=sys.stderr)
+    reserved = args.himalayas_no_serbia + args.no_restrictions
+    if not 0 <= reserved <= args.himalayas <= args.n:
+        print("need 0 <= --himalayas-no-serbia + --no-restrictions <= --himalayas <= --n", file=sys.stderr)
         return 1
     settings = get_settings()
     if settings.private_dir is None:
@@ -105,17 +125,31 @@ def main() -> int:
         settings.private_dir / "eligibility_labels.csv",
         *settings.private_dir.glob("eligibility_heldout*.csv"),
     ]
+    labeled.append(Path(__file__).resolve().parent.parent / "evals/eligibility_challenge.csv")
     seen = {_norm(r["text"]) for f in labeled if f.exists() for r in csv.DictReader(f.open(encoding="utf-8"))}
     by_source = _dedupe(asyncio.run(_wordings(settings.database_url)))
     pools = {s: sorted(t for t in texts if _norm(t) not in seen) for s, texts in by_source.items()}
 
-    plan = {"himalayas": min(args.himalayas, len(pools.get("himalayas", [])))}
-    ats = {s: len(p) for s, p in pools.items() if s != "himalayas" and p}
+    # Himalayas splits into three strata with explicit sizes; ATS sources stay proportional.
+    strata: dict[str, list[str]] = defaultdict(list)
+    for t in pools.pop("himalayas", []):
+        strata[_himalayas_stratum(t)].append(t)
+    plan = {
+        "himalayas_no_serbia": min(args.himalayas_no_serbia, len(strata["himalayas_no_serbia"])),
+        "no_restrictions": min(args.no_restrictions, len(strata["no_restrictions"])),
+    }
+    plan["himalayas_serbia"] = min(args.himalayas - sum(plan.values()), len(strata["himalayas_serbia"]))
+    ats = {s: len(p) for s, p in pools.items() if p}
+    pools |= strata
     try:
-        plan |= _allocate(ats, args.n - plan["himalayas"])
+        plan |= _allocate(ats, args.n - sum(plan.values()))
     except ValueError as e:
         print(e, file=sys.stderr)
         return 1
+
+    if args.dry_run:
+        print("plan:", plan, " pool sizes:", {s: len(p) for s, p in pools.items()})
+        return 0
 
     rng = random.Random(args.seed)
     picked = [(s, t) for s, k in sorted(plan.items()) for t in rng.sample(pools[s], k)]
@@ -123,11 +157,20 @@ def main() -> int:
 
     digest = hashlib.sha256(Path(rules.__file__).read_bytes()).hexdigest()
     with out.open("x", encoding="utf-8", newline="") as f:  # "x": fails if the file appeared meanwhile
-        w = csv.DictWriter(f, fieldnames=["id", "source", "n_postings", "text", "label", "note"])
+        w = csv.DictWriter(f, fieldnames=["id", "source", "stratum", "n_postings", "text", "label", "note"])
         w.writeheader()
-        for i, (s, t) in enumerate(picked, 1):
+        for i, (stratum, t) in enumerate(picked, 1):
+            src = "himalayas" if stratum in strata else stratum
             w.writerow(
-                {"id": i, "source": s, "n_postings": by_source[s][t], "text": t, "label": "", "note": ""}
+                {
+                    "id": i,
+                    "source": src,
+                    "stratum": stratum,
+                    "n_postings": by_source[src][t],
+                    "text": t,
+                    "label": "",
+                    "note": "",
+                }
             )
     with meta.open("x") as f:
         f.write(f"seed={args.seed}\nplan={plan}\nrules_sha256={digest}\n")

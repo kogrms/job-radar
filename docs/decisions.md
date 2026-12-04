@@ -377,3 +377,45 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
   rules: every change agrees with the written labeling rules, and the first-pass numbers are kept below.
   Rules v2 on the reviewed labels: 87.5% by wording (first pass 81.2%), 0 yes-for-no, 0 no-for-yes, 12/80 sent
   to a human; by posting 31.8% (26.7%), 271/393 to a human — nearly all from "No location restrictions listed".
+
+## 2026-12-04 — PR 8: the eligibility LLM on the held-out sets; luna decides, the rules can veto
+
+- **Prompt:** `eligibility-v1`, written by a separate session that saw only the 191 set and the labeling rules
+  (docs/tasks/0006). Frozen at `33bcf47697de` and scored once on both held-out sets with both models.
+  One example in it quoted a whole private label row; after that scoring the orchestrating session replaced
+  it with a synthetic wording (`50c487cbc8ac`, privacy, not results) and re-scored luna once: identical
+  predictions on every row of both sets. The `.meta` files keep both shas. sol was not re-scored.
+- **Results** (reasoning effort low; "wasted" = yes for a no, "dropped" = no for a yes):
+
+| Set | Classifier | Accuracy | Wasted | Dropped | To a human |
+|---|---|---|---|---|---|
+| fresh 80 (by wording) | rules v2 | 87.5% | 0 | 0 | 12 (15%) |
+| | luna / sol | 97.5% / 97.5% | 0 | 0 | 4 (5%) |
+| fresh 80 by posting, without the two no-restrictions rows (135) | rules v2 | 92.6% | 0 | 0 | 13 |
+| | luna | 97.8% | 0 | 0 | 6 |
+| fresh 80 by posting, all (393) | rules v2 | 31.8% | 0 | 0 | 271 |
+| | luna | 99.2% | 0 | 0 | 6 |
+| held-out 60 | rules v1 | 78.3% | 0 | 0 | 13 |
+| | luna / sol | 95.0% / 95.0% | 0 | 0 | 3 |
+| challenge 103 (rules: in-sample) | rules v2 | 92.2% | 0 | 1 | 25 |
+| | luna / sol | 92.2% / 91.3% | 1 / 2 | 0 | 27 |
+
+- **Contamination, stated:**
+  - The prompt's rule that Himalayas' "No location restrictions listed" means worldwide (→ `yes`) came from
+    the owner's ruling given to the session, after the owner had labeled the two such rows of the fresh batch
+    (258 of its 393 postings). The format itself is visible in the collector code. The headline per-posting
+    number is therefore the one without those two rows.
+  - The held-out 60 counts as out-of-sample for the LLM because the firewall held: the session reports no
+    forbidden file opened (task 0006, resolution).
+  - The decision policy below was chosen after seeing these numbers.
+- **Owner rulings recorded in the prompt:** "No location restrictions listed" → `yes` (worldwide); "Remote"
+  next to places outside Serbia means remote within them → `no` (the session derived it from two dev rows and
+  flagged it as policy; sol's one costly validation error came from it, the held-out sets show none).
+- **Decision policy for the pipeline step:** `gpt-6-luna`, effort low, decides. If the rules give a decisive
+  answer (`yes`/`no`) and the LLM disagrees, the result is `unclear` (a human looks). On the held-out sets
+  this veto never fires; on the challenge set it fires 7 times, accuracy unchanged, and does not catch the one
+  wasted application (a "global" next to a US-only restriction, where the rules say `unclear`). It stays as a
+  free guard against prompt regressions. `gpt-6.1-sol` runs as a 10% shadow, never decides: same answers on
+  both held-out sets at 11× the cost ($0.00072 vs $0.000066 per row).
+- **Remaining misses:** home-based-region wordings labeled `no` while the labeling rules say `unclear`
+  (docs/tasks/0008); "fully remote" label conflicts in the 191 set (docs/tasks/0007). Scoring cost: $0.21.

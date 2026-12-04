@@ -1,7 +1,8 @@
 ---
-status: todo
+status: done
 found: 2026-12-04, PR 8 plan (owner + orchestrating session)
 week: 2
+closed_by: 1453b45
 ---
 
 # Write the eligibility LLM prompt, firewalled from every held-out set
@@ -85,3 +86,10 @@ Leave work uncommitted or on branch `w2-eligibility-prompt`; commits only with t
 repo's agent trailer. The final report lists: the files opened outside the allowed list (expected: none),
 `PROMPT_SHA`, model and params, total spend, the numbers above. After that the prompt is frozen: no edits
 until the held-out sets are scored once.
+
+## Resolution (2026-12-04)
+
+Done by the separate session: prompt `eligibility-v1`, eval script with the freeze gate, 27 tests (9 mutants,
+all killed). It reported no forbidden file opened; the full pytest run and its mutation copy touched the
+forbidden tests and `rules.py` only through pytest's summary line. Held-out results: docs/decisions.md,
+2026-12-04.

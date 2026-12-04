@@ -302,3 +302,19 @@ the claim were false.
 - **Fix:** migration autofixed and formatted (no schema change; the CHECK text still matches the model).
 - **Rule:** before a commit, run the CI steps exactly as `ci.yml` does (added to CLAUDE.md).
 
+
+## 2026-12-04 — PR 8 prompt session (task 0006): its own slips, as it reported them
+
+- **Budget:** the eval script's cost cap first dropped rows instead of waiting for reservations to settle;
+  caught on a sol slice, $0.003 lost; fixed before the reported runs.
+- **Shell:** twice hit zsh word splitting in a loop; both runs failed before any API call, nothing spent.
+- **Privacy:** one prompt example quoted a whole private label row. Caught by the orchestrator's pre-commit
+  scan, after the first held-out scoring; replaced and re-scored (decisions.md, 2026-12-04).
+
+## 2026-12-04 — a compressed view of the labeling batch hid what the owner was labeling
+
+- **What:** to label the fresh batch in chat, the orchestrator printed long Himalayas time-zone lists as a
+  min…max range. Two "No location restrictions" rows then looked identical, though one list skips UTC+4…+11.
+  The owner labeled them differently; the review found it and the row was relabeled (it covers Serbia).
+- **Rule:** a view made for labeling must not drop information a label can depend on; compress only what the
+  labeling rules make irrelevant (e.g. long country lists that name Serbia), and say what was compressed.

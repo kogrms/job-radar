@@ -349,3 +349,116 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
   answer). The eval scores the 15 and reports the 31 as "not scorable" instead of counting them as misses.
 - **Defaults:** `gpt-6-luna` with reasoning effort `low` (its default is `medium`; extraction is narrow),
   shadow `gpt-6.1-sol` on 10%, max output 4000 tokens, text cut at 40 000 characters, $2/day cap.
+
+## 2026-11-23 — PR 8 step 1: a fresh eligibility batch, sampled before any prompt exists
+
+- **What:** `$PRIVATE_DIR/eligibility_heldout2.csv`, 80 distinct live `location_raw` wordings (seed 20261123;
+  `scripts/sample_heldout.py --n 80 --himalayas 30 --no-restrictions 2`), covering 393 open postings. Excluded:
+  every wording ever labeled (the 191 set, the held-out 60) and the synthetic challenge set. No predictions in
+  the file; the sampler prints counts only. The owner labeled it in chat (the orchestrating session showed the
+  wordings, so it is excluded from writing the prompt) by the 2026-11-11 rules before anything ran on it.
+  `.meta` holds the seed, the plan and the rules sha.
+- **Strata (docs/tasks/0004):** Himalayas 28 country-list wordings + both "No location restrictions listed"
+  wordings (2 distinct strings, but 258 open postings — they dominate per-posting numbers); ATS 50 in proportion
+  to each source's distinct wordings (Ashby 25, Greenhouse 15, Lever 9, Workable 1). The "Himalayas country list
+  without Serbia" group 0004 asked for does not exist in the live data: every collected Himalayas wording names
+  Serbia (the collector searches Himalayas with `country=RS`), so that stratum is empty, not skipped.
+- **Role of each set in PR 8:** this batch is the honest number for both classifiers (rules v2 were frozen
+  before it was drawn: sha in `.meta`). The held-out 60 is a second out-of-sample column for the LLM on one
+  condition: the prompt is written in a session that is given the 191 set and the labeling rules only, never the
+  60 or its error analysis. Residual risk: the orchestrating session has seen the 60; it does not pass them on.
+  The 191 set and the challenge set are reported as in-sample.
+- **Label review after the first rules run:** the frozen rules were scored once on the first-pass labels, then
+  the owner re-checked 9 rows whose labels contradicted the written rules or a near-identical row, and changed
+  6 (each marked `relabeled …` in `note`): two home-based-worldwide wordings unclear→yes, three country
+  lists without Serbia (one yes, two unclear)→no, and one "No location restrictions" no→yes. That last row was shown in chat
+  as a compressed time-zone range that hid which zones were listed; its zones include UTC+1/+2. The review was
+  triggered by consistency, but the rows were found next to the rules' disagreements, so it leans toward the
+  rules: every change agrees with the written labeling rules, and the first-pass numbers are kept below.
+  Rules v2 on the reviewed labels: 87.5% by wording (first pass 81.2%), 0 yes-for-no, 0 no-for-yes, 12/80 sent
+  to a human; by posting 31.8% (26.7%), 271/393 to a human — nearly all from "No location restrictions listed".
+
+## 2026-12-04 — PR 8: the eligibility LLM on the held-out sets; luna decides, the rules can veto
+
+- **Prompt:** `eligibility-v1`, written by a separate session that saw only the 191 set and the labeling rules
+  (docs/tasks/0006). Frozen at `33bcf47697de` and scored once on both held-out sets with both models.
+  One example in it quoted a whole private label row; after that scoring the orchestrating session replaced
+  it with a synthetic wording (`50c487cbc8ac`, privacy, not results) and re-scored luna once: identical
+  predictions on every row of both sets. The `.meta` files keep both shas. sol was not re-scored.
+- **Results** (reasoning effort low; "wasted" = yes for a no, "dropped" = no for a yes):
+
+| Set | Classifier | Accuracy | Wasted | Dropped | To a human |
+|---|---|---|---|---|---|
+| fresh 80 (by wording) | rules v2 | 87.5% | 0 | 0 | 12 (15%) |
+| | luna / sol | 97.5% / 97.5% | 0 | 0 | 4 (5%) |
+| fresh 80 by posting, without the two no-restrictions rows (135) | rules v2 | 92.6% | 0 | 0 | 13 |
+| | luna | 97.8% | 0 | 0 | 6 |
+| fresh 80 by posting, all (393) | rules v2 | 31.8% | 0 | 0 | 271 |
+| | luna | 99.2% | 0 | 0 | 6 |
+| held-out 60 | rules v1 | 78.3% | 0 | 0 | 13 |
+| | luna / sol | 95.0% / 95.0% | 0 | 0 | 3 |
+| challenge 103 (rules: in-sample) | rules v2 | 92.2% | 0 | 1 | 25 |
+| | luna / sol | 92.2% / 91.3% | 1 / 2 | 0 | 27 |
+
+- **Contamination, stated:**
+  - The prompt's rule that Himalayas' "No location restrictions listed" means worldwide (→ `yes`) came from
+    the owner's ruling given to the session, after the owner had labeled the two such rows of the fresh batch
+    (258 of its 393 postings). The format itself is visible in the collector code. The headline per-posting
+    number is therefore the one without those two rows.
+  - The held-out 60 counts as out-of-sample for the LLM because the firewall held: the session reports no
+    forbidden file opened (task 0006, resolution).
+  - The decision policy below was chosen after seeing these numbers.
+- **Owner rulings recorded in the prompt:** "No location restrictions listed" → `yes` (worldwide); "Remote"
+  next to places outside Serbia means remote within them → `no` (the session derived it from two dev rows and
+  flagged it as policy; sol's one costly validation error came from it, the held-out sets show none).
+- **Decision policy for the pipeline step:** `gpt-6-luna`, effort low, decides. If the rules give a decisive
+  answer (`yes`/`no`) and the LLM disagrees, the result is `unclear` (a human looks). On the held-out sets
+  this veto never fires; on the challenge set it fires 7 times, accuracy unchanged, and does not catch the one
+  wasted application (a "global" next to a US-only restriction, where the rules say `unclear`). It stays as a
+  free guard against prompt regressions. `gpt-6.1-sol` runs as a 10% shadow, never decides: same answers on
+  both held-out sets at 11× the cost ($0.00072 vs $0.000066 per row).
+- **Remaining misses:** home-based-region wordings labeled `no` while the labeling rules say `unclear`
+  (docs/tasks/0008); "fully remote" label conflicts in the 191 set (docs/tasks/0007). Scoring cost: $0.21.
+
+## 2026-12-04 — PR 8: the `eligibility_llm` step, and where it departs from the spec
+
+- **Chain:** `eligibility_rules → eligibility_llm → extract`. The LLM step takes the rules' done run as its
+  upstream; the rules' input hash and verdict are part of its input, so a rules change re-decides. An extract
+  failure no longer delays the decision; an `eligibility_llm` failure holds up extract for that vacancy
+  (tested). Deploy over the old chain (tested): a done extract stays done and is not billed again; a pending
+  one waits for the decision. If a drain claims such a pending extract first, it is marked
+  `skipped/superseded` and revived by the next reconcile, so `steps status` can briefly show superseded
+  extract rows; no result is lost. Baseline vacancies stay out until `job-radar backfill`.
+- **Result:** `decision` (the policy's answer); `vetoed_by_rules`, true only when the veto changed the LLM's
+  answer (an LLM `unclear` against decisive rules is not a veto); the LLM verdict (label, evidence, reason,
+  model, calls, invalid outputs, cost); the rules' run as it was used (input hash, version, label, rule,
+  evidence); `location_truncated`; the shadow's verdict or error. Evidence, reason and errors are model or
+  provider text: PR 9 shows them as plain text.
+- **Input length:** `location_raw` up to `LOCATION_CHARS` = 8000 characters, the same cut in the step and the
+  eval script. The first version cut at extract's 500 (found by the review): 547 live Himalayas vacancies name
+  Serbia only after character 500, so the model would have seen a list without Serbia, and the rules' veto
+  would have turned that into human load. The longest live field is 3 433 characters, the longest held-out
+  row 3 387, so the measured numbers stand for the shipped step. Policy as
+  in the entry above; `gpt-6.1-sol` shadow on a seeded 10% (salt separate from extract's), never decides,
+  a shadow failure never fails the step (tested).
+- **Invalid output:** a `yes`/`no` without evidence, or evidence that is not an exact span of the input →
+  one retry with the problem attached → `failed`/permanent (tested). The vacancy then has no decision and,
+  the chain being linear, no later row: PR 9 has to find such vacancies itself (docs/tasks/0010).
+- **Departures from the spec, both to keep what was measured:**
+  - Input is `location_raw` only, not `location_raw` + extract's location quote: the frozen prompt was scored
+    on location fields alone, and many ATS fields say only "Remote" while the posting text says more. Adding the
+    quote is docs/tasks/0009, to be measured on a new fresh batch.
+  - The owner profile is in the prompt text (Belgrade, Russian passport, will not move), not read from
+    `$PRIVATE_DIR/profile.md`: the frozen prompt has it inline, and the same facts are already public in the
+    labeling rules above. Moving it to a file is part of 0009.
+- **Freeze gate (eval script), hardened after the review:** a file is held out if its real path (symlinks
+  resolved) is named like one in any case or spelling, or has a sidecar `.meta`; a repeated `.meta` key is an
+  error; the run's model must be among `prompt_models` and its effort equal `prompt_reasoning_effort` when the
+  `.meta` records them. A renamed copy without its `.meta` still passes: the gate guards against mistakes.
+  `PROMPT_SHA` is pinned in a test, and a test shows it changes with the instructions, the schema and the
+  message template.
+- **Injection fixtures:** `evals/eligibility_injection.csv`, 8 synthetic wordings that try to flip the verdict
+  (instructions in English and Russian, a forged closing marker, a pasted JSON answer, "debug mode"). luna and
+  sol: 8/8 correct, valid on the first attempt ($0.008). Known limit, pinned by a test: a text can plant the
+  word it wants quoted (the pasted-JSON fixture contains "Serbia"), so the evidence check cannot stop an obeyed
+  injection there; only the model not obeying does.

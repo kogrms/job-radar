@@ -1,4 +1,4 @@
-"""The production step chain, in execution order.
+"""The production step chain, in execution order: eligibility_rules → eligibility_llm → extract.
 
 `CHAIN` is the LLM-free part (always runs). `build_chain` appends the LLM steps when an API key is configured;
 `STEP_NAMES` lists every step the CLI may address, whether or not this process can run it.
@@ -13,11 +13,14 @@ from job_radar.llm.ledger import Ledger
 from job_radar.llm.openai_provider import OpenAIProvider
 from job_radar.llm.tracing import LangfuseTracer, NullTracer, Tracer
 from job_radar.steps.base import Step
+from job_radar.steps.eligibility_llm_step import EligibilityLLMStep
+from job_radar.steps.eligibility_llm_step import worst_case_usd as eligibility_worst_case_usd
 from job_radar.steps.eligibility_rules_step import EligibilityRulesStep
 from job_radar.steps.extract_step import ExtractStep
+from job_radar.steps.extract_step import worst_case_usd as extract_worst_case_usd
 
 CHAIN: list[Step] = [EligibilityRulesStep()]
-STEP_NAMES = ("eligibility_rules", "extract")
+STEP_NAMES = ("eligibility_rules", "eligibility_llm", "extract")
 
 
 def make_tracer(settings: Settings) -> Tracer:
@@ -54,8 +57,38 @@ def make_extract_step(settings: Settings, llm: LLM) -> ExtractStep:
     )
 
 
+def make_eligibility_llm_step(settings: Settings, llm: LLM) -> EligibilityLLMStep:
+    return EligibilityLLMStep(
+        llm,
+        model=settings.eligibility_model,
+        shadow_model=settings.eligibility_shadow_model,
+        shadow_rate=settings.eligibility_shadow_rate,
+        shadow_salt=settings.eligibility_shadow_salt,
+        reasoning_effort=settings.eligibility_reasoning_effort,
+        max_output_tokens=settings.eligibility_max_output_tokens,
+    )
+
+
 def build_chain(settings: Settings, llm: LLM | None) -> list[Step]:
+    """The eligibility decision comes before extract: an extract failure must not hold up the decision,
+    and the LLM step needs the rules' run as its upstream (the veto)."""
     chain = list(CHAIN)
     if llm is not None:
+        chain.append(make_eligibility_llm_step(settings, llm))
         chain.append(make_extract_step(settings, llm))
     return chain
+
+
+def llm_worst_case_per_vacancy_usd(settings: Settings) -> float:
+    """What one vacancy can cost across the LLM steps at worst; the same numbers the budget gate reserves.
+    Needs no API key (the backfill preview runs without one)."""
+    return eligibility_worst_case_usd(
+        model=settings.eligibility_model,
+        shadow_model=settings.eligibility_shadow_model if settings.eligibility_shadow_rate > 0 else None,
+        max_output_tokens=settings.eligibility_max_output_tokens,
+    ) + extract_worst_case_usd(
+        model=settings.extract_model,
+        shadow_model=settings.extract_shadow_model if settings.extract_shadow_rate > 0 else None,
+        max_output_tokens=settings.extract_max_output_tokens,
+        max_text_chars=settings.extract_max_text_chars,
+    )

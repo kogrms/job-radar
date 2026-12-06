@@ -302,3 +302,45 @@ the claim were false.
 - **Fix:** migration autofixed and formatted (no schema change; the CHECK text still matches the model).
 - **Rule:** before a commit, run the CI steps exactly as `ci.yml` does (added to CLAUDE.md).
 
+
+## 2026-12-04 — PR 8 prompt session (task 0006): its own slips, as it reported them
+
+- **Budget:** the eval script's cost cap first dropped rows instead of waiting for reservations to settle;
+  caught on a sol slice, $0.003 lost; fixed before the reported runs.
+- **Shell:** twice hit zsh word splitting in a loop; both runs failed before any API call, nothing spent.
+- **Privacy:** one prompt example quoted a whole private label row. Caught by the orchestrator's pre-commit
+  scan, after the first held-out scoring; replaced and re-scored (decisions.md, 2026-12-04).
+
+## 2026-12-04 — a compressed view of the labeling batch hid what the owner was labeling
+
+- **What:** to label the fresh batch in chat, the orchestrator printed long Himalayas time-zone lists as a
+  min…max range. Two "No location restrictions" rows then looked identical, though one list skips UTC+4…+11.
+  The owner labeled them differently; the review found it and the row was relabeled (it covers Serbia).
+- **Rule:** a view made for labeling must not drop information a label can depend on; compress only what the
+  labeling rules make irrelevant (e.g. long country lists that name Serbia), and say what was compressed.
+
+## 2026-12-04 — PR 8 independent review (reviewer: Claude Sonnet 5.5 with pr-reviewer instructions)
+
+Read-only general-purpose subagent, barred from the API and the private dir; 55 mutants on a temp copy (25
+survived), read-only counts from the dev DB. Every finding below was reproduced by the implementer first.
+
+| # | Finding | Verdict | Action |
+|---|---|---|---|
+| 1 | The step cut `location_raw` at extract's 500 characters; the eval scored whole texts. 547 live Himalayas vacancies name Serbia only after character 500 | **Real bug, high** (not deployed yet) | `LOCATION_CHARS` = 8000 in step and eval; test with a long list naming Serbia last; held-out numbers still apply (longest row 3 387) |
+| 2 | Freeze gate keyed on `"heldout" in path.name`: symlink, case, `held_out` bypass it | **Real bug** | Real path, any case/spelling, or a sidecar `.meta`; tests per variant |
+| 3 | `.meta` duplicate keys: last wins; model and effort not enforced | Real bug, low | Duplicates refused; `prompt_models` / `prompt_reasoning_effort` enforced |
+| 4 | No test that `PROMPT_SHA` covers instructions, schema, template | Test gap | Sha pinned; one test per part |
+| 5 | Cost reservation as an upper bound untested | Test gap (bound holds) | Costliest-run test: 4 calls at max output under the reservation |
+| 6 | Chain-reorder claims untested | Test gap (code fine) | Deploy test: done extract kept, pending one waits, no double billing |
+| 7 | A pending extract claimed before its decision shows as superseded | NIT | Written into decisions.md |
+| 8 | Failed shadow's spend not asserted | Test gap | Test with a billed invalid answer then a transient error |
+| 9–10 | Settings, wiring, `STEP_NAMES`, backfill preview untested | Test gap | Settings-to-step test; backfill cost from one function, tested against the chain |
+| 11–12 | Blank-space evidence, ledger prompt version, eval survivors (sha prefix, budget waits, two-attempt worst case, label case) | Test gaps | One test each |
+| 13 | Result lacks rules evidence/version; `vetoed` true when nothing changed; failed decision leaves PR 9 nothing | Real, design | Rules run stored whole; `vetoed` only when the answer changed; docs/tasks/0010 |
+| 14 | compose missing two settings | NIT | Added |
+
+All 25 surviving mutants rerun after the fixes: killed, plus 10 new ones on the fixes (one survived — the
+case-insensitive name match was masked by a `.meta` in the test — test split, killed).
+
+Lesson for the implementer (me): the step copied extract's input cut without asking what the eval had fed the
+model. "Production sees what was measured" has to be checked field by field, input limits included.

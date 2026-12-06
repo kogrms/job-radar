@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     extract_reasoning_effort: str | None = "low"
     extract_max_output_tokens: int = 4000
     extract_max_text_chars: int = 40000
+    # Eligibility LLM (PR 8; held-out numbers and the policy in decisions.md 2026-12-04). The prompt is
+    # frozen: its sha is in the step input, so editing it re-runs the step. A model change is a new
+    # measurement, not a config tweak.
+    eligibility_model: str = "gpt-6-luna"
+    eligibility_shadow_model: str | None = "gpt-6.1-sol"
+    eligibility_shadow_rate: float = 0.10
+    eligibility_shadow_salt: str = "eligibility-shadow-v1"
+    eligibility_reasoning_effort: str | None = "low"
+    eligibility_max_output_tokens: int = 2000  # as in the held-out eval
 
     # Private data (past decisions, vacancy texts, labels). Never copied into the repo; unset in CI.
     private_dir: Path | None = None

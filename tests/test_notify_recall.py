@@ -1,0 +1,232 @@
+"""The recall report (spec PR 10, "Recall report" and its Verify list): the statistics against published
+values and hand computation, a coverage simulation, and the report on real Postgres."""
+
+import asyncio
+import random
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from job_radar import cli
+from job_radar.config import Settings
+from job_radar.db import make_sessionmaker
+from job_radar.notify.enqueue import count_undecided
+from job_radar.notify.recall import RecallError, build_report, estimate, fn_bound_k0, garwood, report_lines
+from tests.test_notify_sender import CHAT, check, seed
+from tests.test_steps_engine import T0, fetch, posting
+
+# Garwood (1936) exact 95% limits for a Poisson count, as tabulated (e.g. Ulm 1990):
+# k -> (lower, upper).
+PUBLISHED = {
+    0: (0.0, 3.689),
+    1: (0.0253, 5.572),
+    2: (0.2422, 7.225),
+    5: (1.623, 11.668),
+    10: (4.795, 18.390),
+    30: (20.241, 42.827),
+}
+
+
+@pytest.mark.parametrize("k", sorted(PUBLISHED))
+def test_garwood_limits_match_the_published_table(k: int) -> None:
+    lower, upper = garwood(k)
+    assert lower == pytest.approx(PUBLISHED[k][0], abs=0.002)
+    assert upper == pytest.approx(PUBLISHED[k][1], abs=0.002)
+
+
+def test_the_k0_bound_is_the_exact_binomial_one() -> None:
+    bound = fn_bound_k0(0.3)
+    assert bound == pytest.approx(8.40, abs=0.01)  # the spec's number, tighter than Garwood's 3.689 / 0.3
+    assert (1 - 0.3) ** bound == pytest.approx(0.05)
+
+
+def test_an_estimate_computed_by_hand() -> None:
+    # TP = 20, k = 6 at p = 0.3: FN-hat = 20, recall 0.5; Garwood(6) = (2.202, 13.060) scaled by 1 / 0.3.
+    e = estimate(20, 6, 0.3)
+    assert e.fn_hat == pytest.approx(20.0)
+    assert e.point == pytest.approx(0.5)
+    assert e.lower == pytest.approx(20 / (20 + 13.060 / 0.3), abs=0.001)
+    assert e.upper == pytest.approx(20 / (20 + 2.202 / 0.3), abs=0.001)
+
+
+def test_fewer_than_five_sampled_positives_give_bounds_only() -> None:
+    e = estimate(20, 4, 0.3)
+    assert e.point is None and e.lower is not None and e.upper is not None
+    assert e.lower < 20 / (20 + 4 / 0.3) < e.upper
+
+
+def test_k0_gives_a_one_sided_lower_bound() -> None:
+    e = estimate(20, 0, 0.3)
+    assert e.one_sided and e.point is None
+    assert e.lower == pytest.approx(20 / (20 + 8.40), abs=0.001)
+
+
+def test_nothing_to_estimate_without_any_apply() -> None:
+    e = estimate(0, 0, 0.3)
+    assert e.lower is None and e.upper is None
+
+
+@pytest.mark.parametrize("true_recall", [0.5, 0.8, 0.95])
+def test_the_interval_covers_the_true_recall_in_at_least_93_percent_of_draws(true_recall: float) -> None:
+    """1 000 windows of 60 vacancies the owner would apply to: the filter passes each with the true recall,
+    the sample shows each rejected one with p = 0.3. The interval (one-sided at k = 0) must cover the
+    window's recall in >= 93% of them (Garwood is conservative: nominal 95%)."""
+    rng = random.Random(f"recall-{true_recall}")
+    covered = 0
+    for _ in range(1000):
+        tp = sum(rng.random() < true_recall for _ in range(60))
+        fn = 60 - tp
+        k = sum(rng.random() < 0.3 for _ in range(fn))
+        actual = tp / (tp + fn)
+        e = estimate(tp, k, 0.3)
+        assert e.lower is not None and e.upper is not None
+        covered += e.lower <= actual <= e.upper
+    assert covered >= 930
+
+
+# -- the report on real Postgres -----------------------------------------------------------------------------
+
+
+async def outcome(db: AsyncEngine, nid: int, status: str, *taps: str) -> None:
+    """Give notification `nid` its status and, if it was delivered, a send and the owner's taps."""
+    async with db.begin() as conn:
+        await conn.execute(
+            text("UPDATE notifications SET status = :s WHERE id = :n"), {"s": status, "n": nid}
+        )
+        if status != "sent":
+            return
+        send = await conn.scalar(
+            text(
+                "INSERT INTO notification_sends"
+                " (notification_id, status, started_at, chat_id, message_id, text)"
+                " VALUES (:n, 'delivered', :at, :chat, :n, 'x') RETURNING id"
+            ),
+            {"n": nid, "at": T0, "chat": CHAT},
+        )
+        for action in taps:
+            await conn.execute(
+                text(
+                    "INSERT INTO decision_events (notification_id, send_id, action, update_id, at)"
+                    " VALUES (:n, :s, :a, nextval('decision_events_id_seq') + 1000000, :at)"
+                ),
+                {"n": nid, "s": send, "a": action, "at": T0},
+            )
+
+
+async def window(db: AsyncEngine) -> None:
+    """10 filtered and 8 sampled notifications, every status and answer the report must sort."""
+    await seed(db, [posting(f"f{i}", "Belgrade") for i in range(10)], kind="filtered")
+    await seed(
+        db, [posting(f"s{i}", "Belgrade") for i in range(8)], kind="sample", at=T0 + timedelta(seconds=1)
+    )
+    plan: list[tuple[str, tuple[str, ...]]] = [
+        # filtered 1-10: TP = 6 (one corrected to skip later: the first decision counts)
+        *[("sent", ("apply",))] * 5,
+        ("sent", ("apply", "skip")),
+        ("sent", ("skip",)),
+        ("sent", ("skip",)),  # with the correction above, first and current decisions differ in TP (6 vs 5)
+        ("sent", ()),  # unanswered
+        ("cancelled_closed", ()),
+        # sample 11-18: k = 5
+        *[("sent", ("apply",))] * 5,
+        ("sent", ("skip",)),
+        ("unknown", ()),
+        ("sent", ("why",)),  # a why is not an answer
+    ]
+    for nid, (status, taps) in enumerate(plan, 1):
+        await outcome(db, nid, status, *taps)
+
+
+def test_the_report_against_a_hand_computed_window(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+        async with make_sessionmaker(db)() as session:
+            r = await build_report(session, since=T0 - timedelta(days=1), now=T0)
+        assert dict(r.counts["filtered"]) == {"sent": 9, "cancelled_closed": 1}
+        assert dict(r.counts["sample"]) == {"sent": 7, "unknown": 1}
+        assert (r.answered["filtered"], r.applied["filtered"], r.unanswered["filtered"]) == (8, 6, 1)
+        assert (r.answered["sample"], r.applied["sample"], r.unanswered["sample"]) == (6, 5, 1)
+        assert r.result is not None and r.worst is not None
+        # By hand: FN-hat = 5 / 0.3 = 16.67, recall = 6 / 22.67 = 0.265; worst case k = 6: 6 / 26 = 0.231.
+        assert r.result.point == pytest.approx(6 / (6 + 5 / 0.3))
+        assert r.worst.point == pytest.approx(6 / (6 + 6 / 0.3))
+        lines = report_lines(r)
+        assert "  filtered: 10 (sent 9, cancelled_closed 1); closed before sending 1 of 10 (10%)" in lines
+        assert "Filtered, answered 8: apply (TP) 6" in lines
+        assert "Sample (p = 0.30), answered 6: apply (k) 5, FN estimate 16.7" in lines
+        assert any(line.startswith("Recall: recall 26%, 95% interval") for line in lines)
+        assert any(
+            line.startswith("Worst case (unanswered: sample as apply, filtered as skip): recall 23%")
+            for line in lines
+        )
+
+    check(db_url, scenario)
+
+
+def test_notifications_before_the_window_are_left_out(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+        async with make_sessionmaker(db)() as session:
+            r = await build_report(session, since=T0 + timedelta(seconds=1), now=T0)
+        assert sum(r.counts["filtered"].values()) == 0 and sum(r.counts["sample"].values()) == 8
+        assert r.result is not None and r.result.tp == 0
+
+    check(db_url, scenario)
+
+
+def test_a_window_in_which_p_changed_is_refused(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE notifications SET sample_p = 0.2, sample_draw = 0.1 WHERE id = 18")
+            )
+        async with make_sessionmaker(db)() as session:
+            with pytest.raises(RecallError, match="changed"):
+                await build_report(session, since=T0 - timedelta(days=1), now=T0)
+
+    check(db_url, scenario)
+
+
+def test_vacancies_without_a_decision_are_counted_beside_not_in(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+        await fetch(db, T0 + timedelta(seconds=2), [posting("u1", "Belgrade")], complete=False)
+        now = T0 + timedelta(hours=2)
+        async with make_sessionmaker(db)() as session:
+            r = await build_report(session, since=T0 - timedelta(days=1), now=now)
+            expected = sum((await count_undecided(session, since=T0 - timedelta(days=1), now=now)).values())
+        assert r.undecided == expected >= 1
+        assert f"vacancies without a decision: {expected}" in report_lines(r)[3]
+        assert r.result is not None and (r.result.tp, r.result.k) == (6, 5)
+
+    check(db_url, scenario)
+
+
+def test_the_cli_prints_the_report_and_refuses_a_changed_p(
+    db_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = Settings(_env_file=None, database_url=db_url)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    args = cli._parser().parse_args(["report", "recall", "--since", "2000-01-01"])
+
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+
+    check(db_url, scenario)
+    assert asyncio.run(cli._run(args)) == 0
+    out = capsys.readouterr().out
+    assert (
+        out.startswith("Notifications enqueued since 2000-01-01 00:00 CET:") and "Recall: recall 26%" in out
+    )
+
+    async def change_p(db: AsyncEngine) -> None:
+        await window(db)
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE notifications SET sample_p = 0.2 WHERE id = 18"))
+
+    check(db_url, change_p)
+    assert asyncio.run(cli._run(args)) == 2
+    assert "changed" in capsys.readouterr().err

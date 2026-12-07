@@ -1,18 +1,21 @@
-"""Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`."""
+"""Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`,
+`report recall`."""
 
 import argparse
 import asyncio
 import logging
 import signal
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
 from job_radar.llm.ledger import Ledger
 from job_radar.models import NOTIFICATION_STATUSES
 from job_radar.notify import ops as notify_ops
+from job_radar.notify import recall
 from job_radar.notify.bot import Bot, BotStopped
+from job_radar.notify.enqueue import BELGRADE
 from job_radar.notify.render import Card, render_vacancy
 from job_radar.notify.telegram import TelegramClient
 from job_radar.steps import ops
@@ -59,6 +62,13 @@ def _parser() -> argparse.ArgumentParser:
         "run", help="the bot process: long polling, owner-only commands (compose service `bot`)"
     )
     bot_sub.add_parser("test-message", help="send one sample message to the owner, bypassing the outbox")
+
+    report = sub.add_parser("report", help="reports over the owner's labels")
+    report_sub = report.add_subparsers(dest="report_command", required=True)
+    recall_parser = report_sub.add_parser("recall", help="the filter's recall, from the unfiltered sample")
+    recall_parser.add_argument(
+        "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
+    )
     return parser
 
 
@@ -193,6 +203,15 @@ async def _run(args: argparse.Namespace) -> int:
             async with sessionmaker() as session, session.begin():
                 ids = await notify_ops.resend(session, ids=args.ids or None, status=which, force=args.force)
             print(f"queued again: {ids or 'none'}")
+        elif args.command == "report" and args.report_command == "recall":
+            since = datetime.combine(args.since, datetime.min.time(), tzinfo=BELGRADE)
+            async with sessionmaker() as session:
+                try:
+                    built = await recall.build_report(session, since=since, now=datetime.now(UTC))
+                except recall.RecallError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 2
+            print("\n".join(recall.report_lines(built)))
         elif args.command == "bot" and args.bot_command == "run":
             return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":

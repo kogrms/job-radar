@@ -663,3 +663,30 @@ on the view itself (recreated in the test database for the run): all killed. Eve
   guard of a tap, and the repair's order and "closed" line.
 - 54 mutants (the first 37, the reviewer's non-equivalent survivors, the fixes; four on the view): one
   survived (an unanswered tap with foreign data), a test was added, 54 of 54 killed.
+
+## 2026-12-07 — PR 10b: the recall report
+
+**Context.** The unfiltered sample (PR 9: 30% of the vacancies the policy rejected, shown exactly like the
+rest) exists so the owner's taps can say how many vacancies he would apply to the filter loses. Spec:
+docs/specs/week-2.md, PR 10, "Recall report".
+
+**Decision.** `job-radar report recall --since DATE` (Belgrade midnight; one window by `enqueued_at` for both
+parts) prints the counts by kind and status first, the share closed before sending, what is left out (not
+sent, sent but unanswered, vacancies without a decision), then TP (filtered, first decision apply), k (sampled,
+first decision apply), FN-hat = k / p, and recall = TP / (TP + FN) with an exact Poisson (Garwood) 95% interval
+for k scaled by 1 / p. k = 0 gives the one-sided bound FN <= ln 20 / -ln(1 - p) (8.4 at p = 0.3) as a lower
+bound on recall; k < 5 gives bounds only. The unanswered are also shown as a worst case (sample as apply,
+filtered as skip). A window in which p changed is refused (exit 2).
+
+**How it was checked.** The Garwood limits match the published table (k = 0, 1, 2, 5, 10, 30, to 0.002) and
+are computed by bisection on the exact Poisson CDF — no scipy for one function. A hand-computed window (TP 6,
+k 5 at p 0.3: recall 26%, worst case 23%) covers every status, a correction (the first decision counts), an
+unanswered message in each part and a why tap (not an answer). The simulation in the spec: 1 000 windows of
+60 positives at true recall 0.5, 0.8 and 0.95; the interval covers the window's recall in at least 930 of
+them for each. 16 mutants (the limits, their mapping to recall, the k = 0 bound, the point threshold, which
+decision counts, the window, p changes, the worst case): 15 killed at first; the survivor — counting the
+current decision instead of the first — passed because the test window held two corrections that cancelled
+out; one was removed, 16 of 16 killed.
+
+**Where it departs from the spec:** with no apply in either part the report says there is nothing to
+estimate, instead of a recall of 0 (TP = FN = 0 makes the ratio undefined).

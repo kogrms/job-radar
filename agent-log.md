@@ -670,3 +670,16 @@ path had a test); test added, 54 of 54 killed.
 - **Rule (CLAUDE.md):** the local `alembic upgrade head` step targets `job_radar_test` only; the live
   database is migrated, downgraded or written only with the owner's OK. The mistake: "run CI exactly as
   ci.yml does" was followed to the letter, and the letter did not say which database CI's step touches.
+
+## 2026-12-07 — A commit went through over a failing personal-data gate
+
+- **What happened:** commit `0d3bfce` was made and pushed although the personal-data scan of its staged diff
+  reported a hit. The command was `gate; echo "pd rc=$?" && git commit`: `echo` always succeeds, so the
+  `&&` ran the commit whatever the gate said. Every commit of the day had been chained that way; the gate had
+  simply passed each time before.
+- **Damage:** none. The hit was "Langfuse", the stack's own service, in the agent-log line about the Docker
+  restart (already on 9b's reviewed list); checked in the pushed commit.
+- **Same class as** the `| tail` entry (2026-12-06): an exit code that is printed instead of obeyed. The
+  CLAUDE.md rule already covers it ("a check's exit code is the verdict"); the slip was not the rule but
+  wrapping the gate in an `echo` for readability. Now: `gate [allowlist] && git commit`, with the exit code
+  shown only after the chain, never inside it.

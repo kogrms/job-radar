@@ -20,6 +20,7 @@ the review) are not escapes.
 | 2026-11-16 | 5 eligibility rules | Sonnet 5.5 | 13 | 9 | 1 | 3 | 0 | 0 known |
 | 2026-11-16 | 6 step pipeline | Sonnet 5.5 | 17 | 3 | 3 | 11 | 0 | 0 known |
 | 2026-11-17 | 7 LLM client + extract | Sonnet 5.5 | 9 | 5 | 2 | 2 | 0 | 0 known |
+| 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -530,3 +531,35 @@ flaky test: card 0011.
 - **Slip:** building the repo copy for the mutation run, the author (me) copied `.env` (it holds the API key)
   into the session scratchpad, out of habit, though the tests read env vars only. Removed within the same
   command sequence, never printed or read. Rule kept: the copy gets tracked files only.
+
+## 2026-12-07 — PR 9a review (Sonnet, ~165 mutants of its own)
+
+Verdict on the core: at-most-once holds — no sequence made the sender send one notification twice (overlapping
+passes, kill after claim, cancellation mid-send and mid-record, late outcomes after a sweep and a resend). The
+weak part was what the tests pin down: the whitelist, the escaping oracle and the token-in-logs guard.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | A late `delivered` after the owner's `resend` left the notification `queued`: the next pass sent a known-delivered message again | **Real bug** | A fenced `delivered` also moves `queued` → `sent` while `current_send_id` is this send (a claim rebinds it); test |
+| 2 | Closed notifications cancelled one by one inside the claim, under the lock, unbounded: ~8000 would outlive arq's 60 s and stall the queue for good; no DB timeouts, so "a pass ends in 50 s" was not guaranteed; a cancel mid-record lost a delivery | **Real bug** | One bulk UPDATE before the gate; `transaction_timeout` 4 s on every sender transaction (30 + 4 + 20 + 4 < 60, pinned by a test); `record` shielded from cancellation; tests for each |
+| 3 | The escaping test's oracle imported `LINK_CHARS` from the code: removing `@` or `/` passed; cut lengths, whitespace collapse, hidden-character sets unpinned | Test gap (security) | Expected set written out, one test per character; lengths, NFKC, whitespace, `Co`/`Cn` pinned |
+| 4 | "No token in logs" tested nothing: alembic's `fileConfig` disables httpx's logger in the test session; the `from None` check passed `from exc` too (my `or`) | Test gap (security) | Test re-enables the loggers; logger level asserted; `__cause__ is None` and a printed traceback checked |
+| 5 | The "certainly not delivered" whitelist could widen (`WriteTimeout`, `NetworkError`) with CI green; 404 and the 429 default unpinned | Test gap | Every httpx transport error class listed with its verdict; every API status pinned |
+| 6 | Gate and pause arithmetic unpinned (cap counting `unknown`, GREATEST, 30 min ceiling, sweep at 60 s, deadline, spacing over rejected, cancellation swallowed) | Test gap | A test each; the spec numbers pinned in one test |
+| 7 | `https://evil.com\@good.com/x`: urlsplit says good.com, a browser goes to evil.com; fullwidth `＠ ／` passed defang | **Real (security)** | Backslash and any userinfo refused (stricter than the spec's "show the real host"); NFKC before defang |
+| 8 | Huge or negative `retry_after` crashed the pass or hammered Telegram | NIT | Clamped to [1 s, 1 h] |
+| 9 | A systematic 400 fails the whole queue in a pass | Design | Card 0012; recovery is `resend --failed` |
+| 10 | Enqueue/ops mutants surviving (reopen while closed, rejected send blocking reopen, closed or pre-SINCE vacancies counted, `since` boundary, resend of cancelled) | Test gap | Tests added; `matching[-1]` vs `[0]` is equivalent (one run per hash) |
+| 11 | The latest-run approximation misses a vacancy whose rules run is stuck, for as long as it is stuck; summaries pile up across a multi-day pause | NIT | Accepted, written into decisions.md |
+| 12 | Nothing in the schema stops two `sending` rows for one notification | NIT | Partial unique index |
+
+After the fixes: 68 mutants on a copy (the first 24 plus the review's survivors); two survived the first rerun
+— the new transaction timeout and the 3800 cut (unreachable for vacancy text: the field limits keep it under
+~2700) — both now have tests. The per-row "closed since the bulk cancel" fallback was removed instead of
+tested: it covered a millisecond window and its worst case is one message about a just-closed vacancy.
+Also found while fixing: the render tests held literal U+202E / U+200B characters (the editor tool turned
+`\u` escapes into the characters) — a Trojan-Source pattern in a public repo; now escapes.
+The final rerun then hung for 80 minutes on the "no transaction timeout" mutant: the test waited on the held
+lock with nothing to bound it, so the regression it guards would hang CI rather than fail it. The test now
+wraps the claim in `asyncio.timeout(TXN_TIMEOUT_S + 3)`, and the mutation runner has a per-mutant timeout.
+Lesson: a test of a timeout needs its own outer bound.

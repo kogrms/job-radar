@@ -151,9 +151,9 @@ def test_notify_since_and_backlog(db_url: str) -> None:
         await fetch(db, T0, [posting("old", "yes a")])
         await fetch(db, T0 + timedelta(hours=2), [posting("old", "yes a"), posting("new", "yes b")])
         await settle(steps)
-        live = T0 + timedelta(hours=1)
+        live = T0 + timedelta(hours=2)  # exactly when "new" was first seen: "at or after" includes it
         await enqueue(db, steps, since=live)
-        assert [r.backlog for r in await rows(db)] == [False]  # only the vacancy first seen after it
+        assert [(r.vacancy_id, r.backlog) for r in await rows(db)] == [(2, False)]
 
         await enqueue(db, steps, since=T0 - timedelta(days=30))  # NOTIFY_SINCE lowered later
         got = {r.vacancy_id: r.backlog for r in await rows(db)}
@@ -190,6 +190,26 @@ def test_closed_before_any_send_then_reopened_is_requeued_and_sent_once(db_url: 
     check(db_url, scenario)
 
 
+def test_a_cancelled_row_waits_for_the_reopen_and_a_rejected_attempt_does_not_block_it(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        steps = make_steps(db, chain())
+        await fetch(db, T0, [posting("1", "yes a"), posting("2", "yes b")])
+        await settle(steps)
+        await enqueue(db, steps)
+        tg = FakeTelegram(script=[("status", 429, "Too Many Requests", 1)])
+        clock = FakeClock(DAY)
+        await sender(db, tg, clock).run_pass()  # vacancy 1: rejected (certainly not sent), back in the queue
+        await fetch(db, T0 + timedelta(hours=1), [posting("2", "yes b")])  # 1 closes
+        clock.advance(5)
+        await sender(db, tg, clock).run_pass()
+        assert await statuses(db) == ["cancelled_closed", "sent"]
+        assert (await enqueue(db, steps)).requeued_reopened == 0  # still closed: stays cancelled
+        await fetch(db, T0 + timedelta(hours=2), [posting("1", "yes a"), posting("2", "yes b")])
+        assert (await enqueue(db, steps)).requeued_reopened == 1
+
+    check(db_url, scenario)
+
+
 def test_a_reopened_vacancy_whose_message_may_have_arrived_is_not_requeued(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         steps = make_steps(db, chain())
@@ -220,10 +240,18 @@ def test_vacancies_without_a_decision_are_counted_by_cause_not_enqueued(db_url: 
             4: "yes held",
             5: "yes absent",
             6: "yes young",
+            7: "yes llm-fails",
+            8: "yes llm-fails",
+            9: "yes closed",
         }
-        await fetch(db, T0, locations(6, pick))
+        await fetch(db, T0, locations(9, pick))
         await settle(steps)
         async with db.begin() as conn:
+            # 7 closed, 8 first seen before NOTIFY_SINCE: neither is counted; 9 (a `yes`) closed: not enqueued
+            await conn.execute(text("UPDATE vacancies SET closed_at = :t WHERE id IN (7, 9)"), {"t": T0})
+            await conn.execute(
+                text("UPDATE vacancies SET first_seen_at = :t WHERE id = 8"), {"t": SINCE - timedelta(days=1)}
+            )
             await conn.execute(
                 text(
                     "UPDATE step_runs SET status = 'pending', result = NULL,"
@@ -240,7 +268,7 @@ def test_vacancies_without_a_decision_are_counted_by_cause_not_enqueued(db_url: 
                     " WHERE vacancy_id = 6 AND step = 'eligibility_llm'"
                 )
             )
-        await fetch(db, datetime.now(UTC), [posting("7", "yes fresh")], complete=False)  # too new to count
+        await fetch(db, datetime.now(UTC), [posting("10", "yes fresh")], complete=False)  # too new to count
 
         result = await enqueue(db, steps)
         assert result.undecided == {"llm_failed": 1, "held_pending": 1, "absent": 1, "rules_failed": 1}
@@ -279,12 +307,17 @@ def test_one_summary_per_belgrade_date_and_none_when_all_decided(db_url: str) ->
 
 def test_the_summary_carries_the_counts_at_send_time(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
-        steps = make_steps(db, chain(llm_fails=frozenset({"yes fails 1", "yes fails 2"})))
+        steps = make_steps(db, chain(llm_fails=frozenset({"yes fails 1", "yes fails 2", "yes fails 3"})))
         await fetch(db, T0, [posting("1", "yes fails 1")])
         await settle(steps)
         await enqueue(db, steps)
-        await fetch(db, T0 + timedelta(hours=1), [posting("1", "yes fails 1"), posting("2", "yes fails 2")])
-        await settle(steps)  # a second failure after the summary was queued
+        later = [posting("1", "yes fails 1"), posting("2", "yes fails 2"), posting("3", "yes fails 3")]
+        await fetch(db, T0 + timedelta(hours=1), later)
+        await settle(steps)  # a second failure after the summary was queued (the third is before SINCE)
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE vacancies SET first_seen_at = :t WHERE id = 3"), {"t": SINCE - timedelta(days=1)}
+            )
         tg = FakeTelegram()
         await sender(db, tg, FakeClock(DAY)).run_pass()
         assert tg.arrived[0].startswith("Daily summary: 2 vacancies")

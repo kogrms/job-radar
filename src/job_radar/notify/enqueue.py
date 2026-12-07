@@ -169,7 +169,7 @@ async def enqueue_notifications(
             matching = [r for r in candidates if current is not None and r.input_hash == current.hash]
             if not matching:
                 continue  # the shown decision is stale; the current one is not done or not shown
-            run = matching[-1]
+            run = matching[0]  # at most one: (vacancy, step, input_hash) is unique
             draw = sample_draw(vacancy_id)
             kind = kind_for(run.result["decision"], draw)
             inserted = _rowcount(

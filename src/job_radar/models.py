@@ -265,6 +265,13 @@ class NotificationSend(Base):
         Index("ix_notification_sends_started_at", "started_at"),
         Index("ix_notification_sends_notification", "notification_id"),
         Index("ix_notification_sends_sending", "status", postgresql_where=text("status = 'sending'")),
+        # At most one send in flight per notification: backs the claim's fencing in the schema.
+        Index(
+            "uq_notification_sends_one_sending",
+            "notification_id",
+            unique=True,
+            postgresql_where=text("status = 'sending'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

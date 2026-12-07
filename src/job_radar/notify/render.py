@@ -36,7 +36,10 @@ class Card:
 
 
 def defang(value: str, limit: int) -> str:
-    """Untrusted text made inert: one line, no hidden characters, nothing Telegram would make an entity of."""
+    """Untrusted text made inert: one line, no hidden characters, nothing Telegram would make an entity of.
+    NFKC first, so fullwidth or compatibility forms of the link characters (U+FF20 for `@`, ...) are caught
+    too."""
+    value = unicodedata.normalize("NFKC", value)
     visible = "".join(
         " " if ch.isspace() else ch for ch in value if ch.isspace() or unicodedata.category(ch) not in _HIDDEN
     )
@@ -45,15 +48,21 @@ def defang(value: str, limit: int) -> str:
 
 
 def safe_link(url: str) -> tuple[str, str] | None:
-    """(host, url) when the URL may be shown as the message's one link, else None."""
-    if len(url) > URL_CHARS or any(ch.isspace() or unicodedata.category(ch) in _HIDDEN for ch in url):
+    """(host, url) when the URL may be shown as the message's one link, else None.
+
+    Refused: anything but https, whitespace or hidden characters, a backslash (browsers read it as `/`,
+    Python's urlsplit as part of the userinfo, so the shown host could differ from the real one), and any
+    userinfo (`user@host`: job links never need it, and it is the classic way to fake a host)."""
+    if len(url) > URL_CHARS or "\\" in url:
+        return None
+    if any(ch.isspace() or unicodedata.category(ch) in _HIDDEN for ch in url):
         return None
     try:
         parts = urlsplit(url)
         host = parts.hostname
     except ValueError:
         return None
-    if parts.scheme != "https" or not host:
+    if parts.scheme != "https" or not host or "@" in parts.netloc:
         return None
     return host, url
 

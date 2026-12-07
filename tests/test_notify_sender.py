@@ -14,11 +14,13 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from job_radar.db import make_sessionmaker
 from job_radar.notify import ops
-from job_radar.notify.sender import Blocked, Claimed, Outcome, Sender
+from job_radar.notify import sender as sender_module
+from job_radar.notify.sender import Blocked, Claimed, Outcome, Sender, Wait
 from job_radar.postings import Posting
 from tests.notify_fakes import TOKEN, FakeClock, FakeTelegram
 from tests.test_steps_engine import T0, engine_for, fetch, posting, reset
@@ -398,17 +400,20 @@ def test_the_hourly_cap(db_url: str) -> None:
     check(db_url, scenario)
 
 
-def test_a_send_in_flight_counts_against_the_cap(db_url: str) -> None:
+@pytest.mark.parametrize("fifteenth", ["sending", "unknown", "delivered"])
+def test_a_send_in_flight_or_unknown_counts_against_the_cap(db_url: str, fifteenth: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         ids = await seed_n(db, 2)
         async with db.begin() as conn:
-            for status in ["delivered"] * 14 + ["sending"]:  # another pass is sending its 15th right now
+            for i, status in enumerate(
+                ["delivered"] * 14 + [fifteenth]
+            ):  # "sending": another pass, right now
                 await conn.execute(
                     text(
                         "INSERT INTO notification_sends (notification_id, status, started_at, chat_id)"
                         " VALUES (:n, :s, :t, 1)"
                     ),
-                    {"n": ids[0], "s": status, "t": DAY - timedelta(seconds=30)},
+                    {"n": ids[i % 2], "s": status, "t": DAY - timedelta(seconds=30)},
                 )
         got, _ = await sender(db, FakeTelegram(), FakeClock(DAY)).claim()
         assert got == Blocked("hourly_cap")
@@ -494,16 +499,17 @@ def test_no_claim_after_30_seconds_into_a_pass(db_url: str) -> None:
 
 def test_resend_moves_only_unknown_and_failed_unless_forced(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
-        await seed_n(db, 4)
+        await seed_n(db, 5)
         async with db.begin() as conn:
             for vid, status in [(1, "unknown"), (2, "failed"), (3, "sent"), (4, "sending")]:
                 await conn.execute(
                     text("UPDATE notifications SET status = :s WHERE id = :i"), {"s": status, "i": vid}
                 )
+            await conn.execute(text("UPDATE notifications SET status = 'cancelled_closed' WHERE id = 5"))
         async with make_sessionmaker(db)() as session, session.begin():
-            assert await ops.resend(session, ids=[1, 2, 3, 4]) == [1, 2]
-            assert await ops.resend(session, ids=[3, 4], force=True) == [3]
-        assert await statuses(db) == ["queued", "queued", "queued", "sending"]
+            assert await ops.resend(session, ids=[1, 2, 3, 4, 5]) == [1, 2]
+            assert await ops.resend(session, ids=[3, 4, 5], force=True) == [3]
+        assert await statuses(db) == ["queued", "queued", "queued", "sending", "cancelled_closed"]
         async with make_sessionmaker(db)() as session:
             with pytest.raises(ValueError):
                 await ops.resend(session, status="sent")
@@ -532,7 +538,14 @@ def test_sample_and_filtered_messages_are_shaped_the_same(db_url: str) -> None:
     check(db_url, scenario)
 
 
-def test_no_token_in_any_stored_string_or_log_line(db_url: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_no_token_in_any_stored_string_or_log_line(
+    db_url: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Alembic's fileConfig (the db_url fixture) disables loggers that existed before it, httpx's among them;
+    # without this the test could not see the request lines it guards against (review, 2026-12-07).
+    for name in ("httpx", "httpcore"):
+        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+
     async def scenario(db: AsyncEngine) -> None:
         await seed_n(db, 6)
         tg = FakeTelegram(
@@ -558,5 +571,209 @@ def test_no_token_in_any_stored_string_or_log_line(db_url: str, caplog: pytest.L
                 text("SELECT string_agg(row_to_json(s)::text, ' ') FROM notification_sends s")
             ) + await conn.scalar(text("SELECT row_to_json(st)::text FROM sender_state st"))
         assert "Error" in dump and TOKEN not in dump and "telegram.test" not in dump
+
+    check(db_url, scenario)
+
+
+# -- review fixes (2026-12-07) -------------------------------------------------------------------------------
+
+
+def test_a_late_delivery_after_the_owners_resend_is_not_sent_again(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        s = sender(db, tg, clock)
+        a, _ = await s.claim()
+        assert isinstance(a, Claimed)
+        clock.advance(61)
+        await s.sweep()
+        async with make_sessionmaker(db)() as session, session.begin():
+            await ops.resend(session, ids=[a.notification_id])
+        await s.record(a, Outcome("delivered", message_id=5))  # the slow request did get through
+        assert await statuses(db) == ["sent"]
+        clock.advance(600)
+        await sender(db, tg, clock).run_pass()
+        assert tg.arrived == []
+
+    check(db_url, scenario)
+
+
+def test_thousands_of_closed_notifications_are_cancelled_in_one_claim(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        ids = await seed_n(db, 2001)
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE vacancies SET closed_at = :t WHERE id < :last"), {"t": T0, "last": ids[-1]}
+            )
+        night = datetime(2026, 12, 7, 23, 0, tzinfo=UTC)
+        got, cancelled = await sender(db, FakeTelegram(), FakeClock(night)).claim()
+        assert (got, cancelled) == (Blocked("night"), 2000)  # cancelled even before the gate
+        got, cancelled = await sender(db, FakeTelegram(), FakeClock(DAY)).claim()
+        assert isinstance(got, Claimed) and cancelled == 0
+
+    check(db_url, scenario)
+
+
+def test_a_pass_cancelled_while_recording_still_records(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        s = sender(db, tg, clock)
+        real_record, gate = s.record, asyncio.Event()
+
+        async def slow_record(claimed: Claimed, outcome: Outcome) -> None:
+            await gate.wait()
+            await real_record(claimed, outcome)
+
+        s.record = slow_record  # type: ignore[method-assign]
+        task = asyncio.create_task(s.run_pass())
+        for _ in range(500):  # bounded wait for the request to reach the fake
+            if tg.arrived:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()  # arq's timeout, after Telegram answered
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        gate.set()
+        for _ in range(200):
+            if await statuses(db) == ["sent"]:
+                break
+            await asyncio.sleep(0.01)
+        assert await statuses(db) == ["sent"]
+
+    check(db_url, scenario)
+
+
+def test_cancellation_during_the_request_is_not_swallowed(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        tg, clock = FakeTelegram(script=[("hang", 5)]), FakeClock(DAY)
+        task = asyncio.create_task(sender(db, tg, clock).run_pass())
+        for _ in range(500):  # bounded wait for the request to reach the fake
+            if tg.calls:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await statuses(db) == ["sending"]  # left for the sweep: unknown, never resent
+
+    check(db_url, scenario)
+
+
+def test_a_shorter_pause_never_cuts_a_longer_one(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        long_pause = DAY + timedelta(hours=2)
+        clock = FakeClock(DAY)
+        s = sender(db, FakeTelegram(), clock)
+        a, _ = await s.claim()
+        assert isinstance(a, Claimed)
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE sender_state SET paused_until = :t"), {"t": long_pause})
+        await s.record(a, Outcome("requeue", "429", pause_s=7))
+        assert (await pause(db)).paused_until == long_pause
+
+    check(db_url, scenario)
+
+
+def test_the_doubling_pause_stops_at_30_minutes(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE sender_state SET pause_step = 40"))
+        tg, clock = FakeTelegram(script=[("deliver_then_status", 500)]), FakeClock(DAY)
+        await sender(db, tg, clock).run_pass()
+        assert (await pause(db)).paused_until == DAY + timedelta(minutes=30)
+
+    check(db_url, scenario)
+
+
+def test_a_send_younger_than_a_minute_is_not_swept(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        clock = FakeClock(DAY)
+        s = sender(db, FakeTelegram(), clock)
+        await s.claim()
+        clock.advance(59)  # a live pass may hold a send this long (30 s + 20 s deadline + record)
+        assert await s.sweep() == 0
+        clock.advance(2)
+        assert await s.sweep() == 1
+        assert (await pause(db)).paused_until == clock.now + timedelta(seconds=60)  # a swept send pauses too
+
+    check(db_url, scenario)
+
+
+def test_spacing_counts_rejected_attempts_too(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        ids = await seed_n(db, 1)
+        async with db.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO notification_sends (notification_id, status, started_at, chat_id)"
+                    " VALUES (:n, 'rejected', :t, 1)"
+                ),
+                {"n": ids[0], "t": DAY - timedelta(seconds=0.5)},
+            )
+        got, _ = await sender(db, FakeTelegram(), FakeClock(DAY)).claim()
+        assert isinstance(got, Wait) and abs(got.seconds - 0.6) < 1e-6
+
+    check(db_url, scenario)
+
+
+def test_the_schema_allows_one_send_in_flight_per_notification(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        ids = await seed_n(db, 1)
+        insert = text(
+            "INSERT INTO notification_sends (notification_id, status, started_at, chat_id)"
+            " VALUES (:n, 'sending', :t, 1)"
+        )
+        async with db.begin() as conn:
+            await conn.execute(insert, {"n": ids[0], "t": DAY})
+        with pytest.raises(IntegrityError):
+            async with db.begin() as conn:
+                await conn.execute(insert, {"n": ids[0], "t": DAY})
+
+    check(db_url, scenario)
+
+
+def test_claims_are_serialized_by_the_advisory_lock(db_url: str) -> None:
+    """The gate (cap, spacing) is read and acted on under one lock; a second claimer must wait for it."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 2)
+        async with db.connect() as holder:
+            await holder.begin()
+            await holder.execute(
+                text("SELECT pg_advisory_xact_lock(:k)"), {"k": sender_module._SENDER_LOCK_KEY}
+            )
+            task = asyncio.create_task(sender(db, FakeTelegram(), FakeClock(DAY)).claim())
+            await asyncio.sleep(0.5)
+            assert not task.done(), "claim ran without the lock"
+            await holder.rollback()
+        got, _ = await task
+        assert isinstance(got, Claimed)
+
+    check(db_url, scenario)
+
+
+def test_a_claim_gives_up_instead_of_outliving_the_pass(db_url: str) -> None:
+    """Every sender transaction runs under transaction_timeout, lock waits included: a claim stuck behind a
+    held lock fails within seconds rather than past arq's 60 s timeout."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 1)
+        async with db.connect() as holder:
+            await holder.begin()
+            await holder.execute(
+                text("SELECT pg_advisory_xact_lock(:k)"), {"k": sender_module._SENDER_LOCK_KEY}
+            )
+            started = asyncio.get_running_loop().time()
+            # The outer bound turns a missing server timeout into a failure instead of a hung CI job.
+            with pytest.raises(DBAPIError, match="transaction timeout"):
+                async with asyncio.timeout(sender_module.TXN_TIMEOUT_S + 3):
+                    await sender(db, FakeTelegram(), FakeClock(DAY)).claim()
+            assert asyncio.get_running_loop().time() - started < sender_module.TXN_TIMEOUT_S + 2
+            await holder.rollback()
 
     check(db_url, scenario)

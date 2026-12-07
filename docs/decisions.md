@@ -513,8 +513,28 @@ review rounds kept finding holes in that machinery (agent-log, 2026-12-06).
 `KeyError` on each and burned their attempts until they failed as exhausted; low-id rows of missing steps
 also filled every batch. All three claim statements now filter `step IN :chain` (tested both ways).
 
-**Verification.** 76 new tests (with parametrized cases) against real Postgres with a fake Telegram (`httpx.MockTransport`) and a fake
+**After the review (same day; agent-log, PR 9a review):**
+- A late `delivered` also closes a notification the owner re-queued with `resend` while it still points at
+  that send; otherwise the sender would send a message it knows was delivered.
+- Closed notifications are cancelled in one statement before the gate, not row by row inside the claim (a
+  long closed backlog could outlive arq's timeout and stall the queue for good).
+- Every sender transaction runs under Postgres 17's `transaction_timeout` (4 s, lock waits included), so a
+  pass is bounded: 30 s of claims + 4 + 20 s send + 4 < 60. Recording the outcome is shielded from
+  cancellation: a pass killed after Telegram answered still writes `delivered`.
+- **Departure: a URL with any userinfo or a backslash is not shown** ("(no link)"). The spec showed the real
+  host after `urlsplit`; but `urlsplit` and browsers disagree on `\` (`https://evil.com\@good.com` is
+  good.com to Python, evil.com to a browser), and job links never carry userinfo. Untrusted fields are
+  NFKC-normalized before escaping (fullwidth `@` and `/`).
+- `retry_after` is clamped to [1 s, 1 h]; a partial unique index allows one `sending` row per notification.
+- The latest-run approximation has one more blind spot than stated above: a vacancy whose rules run is stuck
+  `pending` behind a stale `done` decision is neither enqueued nor counted for as long as it is stuck (rules
+  runs are free and fast, so this needs a broken worker). A sender paused for days sends one summary per
+  missed date when it resumes. Both accepted.
+- A systematic 400 fails the whole queue in one pass: docs/tasks/0012.
+
+**Verification.** 76 new tests (with parametrized cases) at first, more after the review against real Postgres with a fake Telegram (`httpx.MockTransport`) and a fake
 clock, then 24 mutants on a copy of the repo (removing the fence, resending 5xx, dropping the sweep, the lock,
 the Belgrade time zone, the 30 s stop, the doubling, the word joiners …): all killed, three only after the
-tests were strengthened (agent-log). The real-bot check (`job-radar bot test-message`) waits for the owner's
+tests were strengthened (agent-log). After the review: 68 mutants, the first 24 plus the ones that survived
+the reviewer's run; all killed. The real-bot check (`job-radar bot test-message`) waits for the owner's
 token.

@@ -56,9 +56,11 @@ _IDS_CHUNK = 10000
 # Serializes budget-gated claims across workers (pg_advisory_xact_lock key; any constant unique to this app).
 _BUDGET_LOCK_KEY = 0x6A72_6275
 _TODAY_UTC = "date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+# `step IN :chain`: a worker claims only steps it can run. Without it a worker whose chain lacks a step (no
+# API key, so no LLM steps) claimed those rows, raised KeyError on each and burned their attempts (PR 9 fix).
 _CLAIM_SQL = (
     "WITH c AS MATERIALIZED (SELECT id FROM step_runs WHERE {claimable}"
-    "  AND attempts < :cap {extra} ORDER BY id LIMIT :n FOR UPDATE SKIP LOCKED)"
+    "  AND attempts < :cap AND step IN :chain {extra} ORDER BY id LIMIT :n FOR UPDATE SKIP LOCKED)"
     " UPDATE step_runs sr SET status='running', claim_token=gen_random_uuid()::text,"
     " attempts=sr.attempts + 1,"
     " lease_until=now() + make_interval(secs => :lease),"
@@ -130,7 +132,7 @@ class Engine:
 
     # -- creating work ------------------------------------------------------------------------------------
 
-    async def _desired(self, session: AsyncSession, vacancy: Vacancy) -> dict[str, StepInput]:
+    async def desired_inputs(self, session: AsyncSession, vacancy: Vacancy) -> dict[str, StepInput]:
         """Walk the chain from committed state: each step's desired input, as far as done upstreams allow."""
         desired: dict[str, StepInput] = {}
         upstream: StepRun | None = None
@@ -174,7 +176,7 @@ class Engine:
             desired_rows: list[dict[str, Any]] = []
             desired_hash: dict[tuple[int, str], str] = {}
             for v in vacancies:
-                for name, inp in (await self._desired(session, v)).items():
+                for name, inp in (await self.desired_inputs(session, v)).items():
                     desired_rows.append(
                         {"vacancy_id": v.id, "step": name, "input_hash": inp.hash, "status": "pending"}
                     )
@@ -258,14 +260,14 @@ class Engine:
             await session.execute(
                 text(
                     f"WITH c AS MATERIALIZED (SELECT id FROM step_runs WHERE {CLAIMABLE}"
-                    "  AND attempts >= :cap FOR UPDATE SKIP LOCKED)"
+                    "  AND attempts >= :cap AND step IN :chain FOR UPDATE SKIP LOCKED)"
                     " UPDATE step_runs sr SET status='failed', error_class='exhausted', result=NULL,"
                     " error_message='attempt cap reached after ' || sr.attempts || ' claims (incl."
                     " lease-expiry reclaims); last error: ' || COALESCE(sr.error_message, 'none'),"
                     " claim_token=NULL, lease_until=NULL, finished_at=now(), updated_at=now()"
                     " FROM c WHERE sr.id = c.id"
-                ),
-                {"cap": self.attempt_cap},
+                ).bindparams(bindparam("chain", expanding=True)),
+                {"cap": self.attempt_cap, "chain": list(self.by_name)},
             )
             if not self.costly:
                 rows = await self._claim(session, self.batch_size)
@@ -279,11 +281,20 @@ class Engine:
     async def _claim(self, session: AsyncSession, n: int, extra: str = "", **params: Any) -> list[Any]:
         if n <= 0:
             return []
-        stmt = text(_CLAIM_SQL.format(claimable=CLAIMABLE, extra=extra))
+        stmt = text(_CLAIM_SQL.format(claimable=CLAIMABLE, extra=extra)).bindparams(
+            bindparam("chain", expanding=True)
+        )
         if "costly" in params:
             stmt = stmt.bindparams(bindparam("costly", expanding=True))
         result = await session.execute(
-            stmt, {"cap": self.attempt_cap, "lease": self.lease_seconds, "n": n, **params}
+            stmt,
+            {
+                "cap": self.attempt_cap,
+                "lease": self.lease_seconds,
+                "n": n,
+                "chain": list(self.by_name),
+                **params,
+            },
         )
         return list(result.all())
 
@@ -382,7 +393,7 @@ class Engine:
         vacancy = await session.get(Vacancy, claim.vacancy_id)
         if vacancy is None or vacancy.closed_at is not None:
             return None
-        return (await self._desired(session, vacancy)).get(claim.step)
+        return (await self.desired_inputs(session, vacancy)).get(claim.step)
 
     async def run_claim(self, claim: Claim, lost: asyncio.Event | None = None) -> str:
         """Execute one claimed row to a terminal write (or a backoff re-queue). Returns the outcome kind.

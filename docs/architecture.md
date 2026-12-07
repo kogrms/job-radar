@@ -44,7 +44,7 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1�
 | Eligibility classifier | "Can the owner take this from Serbia with a Russian passport?" → yes / no / unknown. Unknown goes to the human | LLM + rules; benchmark of 191 hand-labeled wordings | W2 |
 | Scoring | Fit against the CV. Cheap local model filters first, strong model scores the rest | Ollama (Qwen 7–8B) + API model | W3 (moved from W2, see decisions 2026-11-16), cascade W4 |
 | Workflow state | Each step's status, result and error stored separately; steps idempotent; resumes after `kill -9` | Postgres (`step_runs`, state-based reconcile, leases with fenced commits) + arq cron | W2 |
-| Telegram bot | Daily digest, buttons apply / skip / why; every decision becomes a label; 10–20% shown unfiltered | aiogram, own container | W2 |
+| Telegram notifications | One message per shown vacancy, buttons apply / skip / why; every decision becomes a label; 30% of `no` decisions shown unfiltered | Outbox table + sender cron (at-most-once), own httpx client, bot process in its own container | W2 |
 | RAG | Chunks of `cv.md`, `log.md`, past application folders; hybrid search + reranking; recall@k | pgvector + Postgres FTS | W3 |
 | Letter agent | Writes a cover letter and screening prep; every claim cites a chunk; unsupported-claim rate measured | LLM with tools, SSE | W3 |
 | Evals | Frozen scoring set, eligibility benchmark, model table (accuracy × p50/p95 × cost × invalid rate), LLM judge, CI gate | Inspect AI, Langfuse datasets, GitHub Actions | W1 baseline, W4 |
@@ -52,6 +52,29 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1�
 | LangGraph variant | The letter step re-implemented on LangGraph to compare with our own orchestrator | LangGraph, PostgresSaver, `interrupt()` | W5 |
 | Web UI | Inbox with score explanations, same HITL buttons as the bot, streaming letter with abort that reaches the LLM call | Next.js App Router, TypeScript | W6 |
 | Operations | Provider rate limits with backoff, fallback model, timeouts; `docker compose up` in 10 minutes | — | W6 |
+
+## Notifications (W2, PR 9)
+
+```
+ eligibility_llm done ──▶ enqueue cron ──▶ notifications (outbox) ──▶ sender cron ──▶ Telegram ──▶ owner
+   (step_runs)            every minute     one row per vacancy,       sweep, claim,        plain text,
+                          yes / unclear /  ever; decision snapshot    send once, record    no decision shown
+                          30% sample of no
+```
+
+- **An outbox beside the engine, not a pipeline step.** A step is re-run, skipped, revived and reclaimed; a
+  message sent from one would be duplicated or lost. A cron turns `done` decisions into rows of
+  `notifications` (unique per vacancy); a second cron sends them.
+- **At-most-once.** Each send is claimed in the database (advisory lock + `SKIP LOCKED`), sent with no
+  transaction open, and recorded fenced on its send id. Only a closed list of answers means "certainly not
+  delivered" and goes back to the queue; any other outcome is `unknown`: never resent by the sender, listed by
+  `job-radar notifications status`, resent only by `job-radar notifications resend`.
+- **Gate:** 09:00–21:00 Europe/Belgrade, 15 messages per rolling hour, ≥ 1.1 s apart, a pause that doubles
+  on outages and survives restarts. All times from an injected clock (tested at the DST change).
+- **Unfiltered sample:** p = 0.30 of `no` decisions, seeded by vacancy id with its own salt, shaped exactly
+  like a shown message (the renderer never sees the decision), so the owner's labels measure recall.
+- **No bot framework:** five Bot API calls on httpx; the token never reaches an error, a log line or the DB.
+- Vacancies left without a decision are counted by cause and announced once a day, not messaged one by one.
 
 ## Data
 

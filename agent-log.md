@@ -20,6 +20,7 @@ the review) are not escapes.
 | 2026-11-16 | 5 eligibility rules | Sonnet 5.5 | 13 | 9 | 1 | 3 | 0 | 0 known |
 | 2026-11-16 | 6 step pipeline | Sonnet 5.5 | 17 | 3 | 3 | 11 | 0 | 0 known |
 | 2026-11-17 | 7 LLM client + extract | Sonnet 5.5 | 9 | 5 | 2 | 2 | 0 | 0 known |
+| 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -344,3 +345,221 @@ case-insensitive name match was masked by a `.meta` in the test — test split, 
 
 Lesson for the implementer (me): the step copied extract's input cut without asking what the eval had fed the
 model. "Production sees what was measured" has to be checked field by field, input limits included.
+
+## 2026-12-06 — PR 9/10 spec review, draft 3 (reviewer: Claude Sonnet 5.5, pr-reviewer spec-review mode)
+
+Read-only; engine, models, ops, the eligibility_llm step, collectors and the PR 6 baseline migration read against
+the spec. 21 findings; the three about the engine and the token leak were reproduced by the author before the
+verdict (revive path, claim gate scope, httpx logging the URL with the token at INFO and in its exception text).
+
+| # | Finding | Verdict | Change in draft 4 |
+|---|---|---|---|
+| 1 | Notify hash covered the decision: any re-run decision, p change or title change resends | **Real, high** | Hash = vacancy id + version; decision snapshot at send time |
+| 2 | Close → reopen revives the row to `pending` → resend | **Real, high** | Revive restores a delivered side-effect row to `waiting_human`/`done` |
+| 3 | "At most two messages" false: every attempt can resend | **Real, high** | Outbox per attempt, tag `#run.attempt`, bound = attempt cap 3 |
+| 4 | Claim gate only exists for costly steps; no sample flag for an exemption | **Real, high** | Step-specific gate under its own lock; sample exemption dropped (cap delays, never drops) |
+| 5 | No baseline mechanism for `notify` | **Real, high** | `NOTIFY_SINCE` in `build_input`; unset = step off |
+| 6 | Bot token in httpx INFO logs and exception text → DB | **Real, high** | Client without URLs in errors; httpx loggers at WARNING; test |
+| 7 | Plain text still auto-links URLs, mentions, commands | Real | Fields neutralised; previews off; https-only vacancy URL |
+| 8 | Sample formula, salt, independence unspecified | Real | `decision=='no' and draw<p`, own salt, independence test |
+| 9 | Cap exemption makes the sample distinguishable by timing | Real | Same queue for all |
+| 10 | Retry of a failed decision → second message; failed-upstream lookup unspecified | Real | Stable hash; one lookup rule for reconcile/claim/commit; failed rules via /status |
+| 11 | Outage / 403 burns attempts; `retry_after` cannot be expressed | Real | `retry_after_s`, `pause_step_s` |
+| 12 | Window: time zone, clock seam, morning burst | Real | zoneinfo + tzdata, injected clock, cap applies at 09:00 |
+| 13 | PR 9 would ship messages without buttons | Real | Merges with notify off; `bot test-message` |
+| 14 | Poison update stops the bot; no startup hygiene | Real | Known 400s handled, 3 tries then skip, `allowed_updates`, `deleteWebhook`, 409 exit |
+| 15 | Two-tap skip vs first-write-wins undefined | Real | State table |
+| 16 | Labels lack p/draw, veto, timings | Real | Added; unique per vacancy |
+| 17 | "Sampled apply / p" is missed positives, not recall; 30-decision floor wrong | Real | TP/(TP+FN̂), Wilson, rule of three, ≥ 5 positives |
+| 18 | Per-chat rate, 4096 cut vs tag | Real | ≥ 1.1 s spacing; cut before the tag |
+| 19 | Owner id unset, setup mode spoofable, DB role | Real | Step off without config; log name + username; same DB user stated |
+| 20 | Docs drift (architecture.md, PR refs, must-have line) | NIT | Fixed / listed for the PR |
+| 21 | Weak verify items | Real | Verify lists rewritten |
+
+False alarms: none. Lesson for the spec author (me): a step with a side effect cannot reuse the engine's
+"input changed → re-run" identity; its identity is the effect (one message per vacancy), and every engine path that
+re-queues a row (revive, retry, reclaim, transient error) has to be checked against it.
+
+## 2026-12-06 — PR 9/10 spec review, round 2 (draft 4; same reviewer setup)
+
+Of the 21 first-round findings, 8 were not really closed; 17 new ones. Nearly all came from one root: draft 4 kept
+`notify` as a step of the PR 6 engine. The engine re-runs a step when its input changes, skips it on close,
+revives it on reopen, reclaims it on lease loss, counts attempts at claim — each correct for a pure computation and
+each a duplicate, a lost message or a burned attempt for a step with a side effect. Patching path by path did not
+converge (round 1 → draft 4 added seven engine changes; round 2 found holes in five of them).
+
+| Group | Findings | Verdict | Draft 5 |
+|---|---|---|---|
+| Side effect inside the engine | 2, 3, 4, 15 (open), B1–B5, B9, B10, B12, B13, B16 | **Real** | Transactional outbox: `notifications` (unique per vacancy, enqueued by a state-based cron) + `notification_sends` (one row per send, serial id = tag); its own sender and gate; engine unchanged |
+| Failed-decision messages | B6 | **Real** | No per-vacancy message; counts in `/status` and a daily line |
+| Order / release path / labels | B7, B8, B16 | Real | Oldest first-seen in the sender; release = lower `NOTIFY_SINCE`; tap events with unique `update_id`, label = latest |
+| Neutralisation | 7, B11 | Real | Word joiner after `.@/:#$+`; host shown before the vacancy link; fuzz test |
+| Recall maths | 17, B14 | Real | Horvitz–Thompson FN̂ = k/p, delta-method interval, unanswered both ways |
+| Off switch | B15 | **Real, pre-existing** | Claim filtered by the chain's steps (also hits a worker without an API key today) |
+| Docs drift | 20, B17 | NIT | Fixed |
+
+Lesson for the spec author (me): when a design needs one exception per engine path, the design is in the wrong
+place. Side effects get their own durable state (an outbox) instead of borrowing a computation engine's.
+
+## 2026-12-06 — PR 9/10 spec review, round 3 (draft 5; same reviewer setup)
+
+The outbox redesign held: no engine path produces a duplicate any more. 19 findings inside it, all closed in
+draft 6 without changing the design. The author checked the arq claim before the verdict: cron uniqueness is per
+scheduled slot (`arq/worker.py:758`), so passes can overlap, and the PR 6 comment in `worker.py` saying otherwise
+is wrong (escape against the PR 6 review: the comment was never tested; nothing broke because the drain claims with
+`SKIP LOCKED`).
+
+| # | Finding | Verdict | Draft 6 |
+|---|---|---|---|
+| 1–2 | Lock kind unspecified; arq does not prevent overlapping passes; "in flight" vs "crashed" undecidable | **Real, high** | Session-level `pg_try_advisory_lock` held for the pass, no transaction across network calls; 45 s pass deadline; `worker.py` comment fixed |
+| 3 | 5xx / timeouts burn the 3-send bound in seconds; failed is final | **Real, high** | Pause on `unknown` (60 s doubling to 30 min); pre-request errors `rejected`; `notifications retry` |
+| 4 | "Why" before a decision reveals the sample (snapshot is always `no`) | **Real, high** | Before a decision "why" shows vacancy facts only; recall uses the first decision |
+| 5 | An edit without `reply_markup` drops the buttons; `unknown`-delivered copies have no id; appended lines overflow | **Real** | Edits always carry the keyboard; id learned from the first tap; cut at 3800; edits via the sender's gate |
+| 6 | Daily line outside the machinery; cron time zone is UTC | Real | `summary` notification, unique per Belgrade date, same sender and gate |
+| 7 | Enqueue input cost and a keyless worker | Real | Candidates only; off switch needs `eligibility_llm` in the chain |
+| 8 | `cancelled_closed` final on a flapping board | Real | Re-queued on reopen if never sent |
+| 9 | Recall: "both ways" vacuous; wrong gate; per-row p; k = 0 bound | Real | Garwood limits, gate on k ≥ 5, sums over 1/pᵢ, exact k = 0 bound, unanswered as worst case; coverage simulation |
+| 10 | "No decision" counted only failed runs | Real | Counted by cause: failed, held pending, step absent, failed rules |
+| 11 | Label view ambiguous (reason after apply; ordering) | Real | Ordered by `update_id`; ignored taps stored with a flag |
+| 12 | Bot's table list wrong | Real | Listed per read / write |
+| 13 | Engine fix must cover three statements | Real | Both claim paths and the exhaustion sweep; starvation test |
+| 14 | No HTTP timeouts / pass deadline | Real | 5 s / 15 s, 45 s pass, cron timeout 60 s |
+| 15 | Released backlog starves fresh vacancies | Real | `backlog` flag sorts after fresh |
+| 16 | A DB blip drops a tap | Real | Transient errors retried, offset kept |
+| 17 | Bot's 429s invisible to the sender | Real | Bot writes the pause too |
+| 18 | `#` tag is a hashtag; host parsing | NIT | Reference without `#`; `urlsplit().hostname` |
+| 19 | Backlog arithmetic, 0010 wording | NIT | Fixed |
+
+False alarms: none. The rounds converge: round 1 (21) → round 2 (25, a redesign) → round 3 (19, all local).
+
+## 2026-12-06 — PR 9/10 spec review, round 4 (draft 6; same reviewer setup)
+
+8 of the 19 round-3 changes were not sufficient; 12 findings in all. Two were design-level, the rest schema and
+wording. All closed in draft 7.
+
+| # | Finding | Verdict | Draft 7 |
+|---|---|---|---|
+| B1–B2 | A session advisory lock on a pooled connection survives a cancelled pass (sender silent until the connection is recycled), is re-entrant on one connection, and nothing notices the lock connection dying | **Real, high** | Lease row in `sender_state` (`holder`, `lease_until`), renewed before every send with the holder fence — the engine's own pattern; no new send after 35 s |
+| B3 | "10-minute outage loses nothing" contradicted the 3-send bound (head notification failed after 3 minutes) | **Real, high** | A 5xx *answer* is `rejected`; only read timeouts / resets are `unknown`; after an `unknown` the sender probes with `getMe` before sending again |
+| B4 | Edits vs sends unordered; "not modified" loops; reason row only appeared inside the window | **Real** | The bot edits the tapped copy at once; the sender only catches up other copies, one edit per send, versioned |
+| B5 | Bot and sender race on shared columns | Real | `edit_version` counter; `GREATEST` for the pause; message id written only when NULL |
+| B6 | A tap names the notification, not the copy | Real | `callback_data` carries the send id |
+| B7 | `update_id` is not monotonic (Telegram restarts it after a quiet week) | Real | Order by event id |
+| B8 | `backlog` not computable at insert | Real | `live_since` kept in `bot_state` |
+| B9 | `summary` had no schema and would get buttons | Real | Nullable `vacancy_id` + `summary_date` with a CHECK and a partial unique index; no keyboard; rendered at send time |
+| B10 | "Never sent" undefined for `unknown` sends | Real | Zero delivered-or-unknown sends; `enqueued_at` kept; bound spans re-queues |
+| B11–B12 | Interval labelling; mixed p | NIT | One-sided / two-sided labelled; a window with changed p is refused |
+
+False alarms: none. Lesson for the spec author (me): when the engine already has a working pattern for a problem
+(a fenced lease for "exactly one worker owns this"), reuse it before inventing a second mechanism with different
+failure modes (an advisory lock on a pooled connection).
+
+## 2026-12-06 — PR 9/10 spec review, round 5 (draft 7; narrow: lease, probing, edits)
+
+13 findings, all real, closed in draft 8.
+
+| # | Finding | Verdict | Draft 8 |
+|---|---|---|---|
+| 1 | The tapped copy was never caught up; a stale sender edit could land after the bot's | **Real** | `edit_version` on every copy; editors set `edited_version` to the value they read |
+| 2 | The lease was never released: sending ran every 2 minutes | **Real, blocks go-live** | Fenced release in `finally` |
+| 3 | No seeded row; `NULL < now()` never matches; holder must be per pass | **Real, blocks go-live** | Seeded by the migration; `IS NULL OR <=`; uuid per pass |
+| 4 | Send rows not tied to a holder; a zombie could overwrite an outcome | **Real** | Orphan sweep right after taking the lease; `holder` on the send row; fenced outcome writes |
+| 5 | Lease on DB `now()` vs the injected clock: untestable | **Real** | `:now` from the injected clock everywhere |
+| 6 | 502/503/504 can come after delivery but were `rejected` (unbounded duplicates) | **Real** | Those are `unknown`; other 5xx `rejected` with a cap of 10 |
+| 7 | Probing claim false in a partial outage | **Real** | Pause doubles on `unknown` too; bound stated as 3 per notification; duplicate risk stated |
+| 8 | Probing state, window and 401 on the probe unspecified | Real | Derived from data; gate applies; 401/403 → 1 h |
+| 9 | Edit text undefined; correction could append | Real | One renderer for bot and sender; one decision line rebuilt |
+| 10 | Two non-atomic edit calls | Real | One `editMessageText` with the keyboard; `editMessageReplyMarkup` dropped |
+| 11 | Bot 429s could pause sending | Real | The bot backs off itself (≤ 60 s); only the sender writes the pause |
+| 12–13 | Stale copies overnight; renew before every outbound call | NIT | Accepted and stated; renew before send, edit and probe |
+
+Trend: 21 → 25 → 19 → 12 → 13, the last two rounds on progressively narrower mechanisms. Lesson for the spec
+author (me): reusing a pattern (the engine's lease) means reusing all of it — seed, `IS NULL`, release, fenced
+writes, testable clock — not its headline.
+
+## 2026-12-06 — PR 9/10 design reset to at-most-once (owner decision), draft 9
+
+Asked why findings did not fall (21 → 25 → 19 → 12 → 13), the author's answer to the owner: severity fell, but
+every fix added a mechanism with its own holes, and nearly all findings of rounds 3–5 came from one requirement —
+at-least-once sending (resend when unsure): copy bound, probing, lease, versioned edits of several copies. The
+owner chose at-most-once: a send whose outcome is unknown is never repeated by the sender; the vacancy is listed in
+`/status` and resent by the owner's command. Draft 9 removes the lease (per-notification claim with `SKIP LOCKED`
+inside a short transaction under an advisory xact lock for the gate), the copy bound and the probe. Lesson for the
+author (me): when review findings keep coming from one requirement, question the requirement before patching its
+consequences — and put the trade-off to the owner early, not after five rounds.
+
+## 2026-12-06 — PR 9/10 full spec review of draft 9 (at-most-once)
+
+Full scope (PR 9, PR 10, header, questions, card 0010). Verdict on the core: claim under an advisory xact lock +
+`SKIP LOCKED`, send outside any transaction, at-most-once — sound, no blocker; no earlier fix dropped that still
+matters. 19 edge findings, all closed in draft 10:
+
+| # | Finding | Verdict | Draft 10 |
+|---|---|---|---|
+| 1 | Cap counted send rows incl. cancellations and rejections | **Real** | Cancel without a send row; cap counts delivered / unknown / sending |
+| 2 | Global rejections (403, 429, outage) failed the head notification | **Real** | Global conditions only pause; only a specific 400 fails a notification |
+| 3 | Stored offset + Telegram's random `update_id` after a quiet week drops taps | **Real** | Offset in memory only, unset at start and after 6 idle days; idempotent handlers |
+| 4 | Telegram has answered 500 to requests it carried out | **Real** | Every 5xx is `unknown` |
+| 5 | Transport errors unmapped | Real | Closed whitelist of certain-not-delivered; everything else `unknown` |
+| 6 | "≤ 20 s" false under httpx per-operation timeouts | Real | `asyncio.timeout(20)`, all four timeouts, last claim at 30 s |
+| 7 | Late outcome writes unfenced | **Real** | Fenced on send id + `sending` and `current_send_id` |
+| 8 | Sweep could skip at night / when paused | Real | Sweep first, every pass, before the gate |
+| 9–10 | `resend` and tap transitions unconditional | Real | Conditional UPDATEs; tap marks `sent` only from `unknown` on that send |
+| 11–13 | Write lists, send statuses, edit columns undefined | Real | Table list with writers; statuses enumerated; edit columns placed |
+| 14 | Recall exclusions incomplete | Real | Counts per status printed; only `sent` + decided enter |
+| 15–16 | Spacing loop; `FOR UPDATE` locking vacancies | Real | Wait-and-repeat with an injected sleeper; `FOR UPDATE OF n` |
+| 17 | No API base URL for the fake server; compose env | Real | `TELEGRAM_API_BASE`; compose lists |
+| 18 | PR 9 size | Risk | CLI listed; bot process splits off past ~1500 lines |
+| 19 | k = 0 bound vs Garwood | NIT | Stated as a deliberate choice |
+
+## 2026-12-06 — Commit made over a failing test: exit code masked by `| tail`
+
+Committing the approved draft 10 (c4d6255, docs only), the author (me) ran the checks as
+`uv run pytest -q 2>&1 | tail -1 && git commit ...`. The pipe's status is `tail`'s, so the chain went on although
+the summary line said one test failed. The commit touched no code and six later full runs passed (CI green too),
+so the failure is a flaky test, not a regression — but its name was cut off by `tail -1` and is unknown. Rule added
+to CLAUDE.md: never pipe a check into `tail`/`grep`/`head` in a chain; run it unpiped or under `pipefail`. The
+flaky test: card 0011.
+
+## 2026-12-07 — PR 9a: mutation survivors, and `.env` copied into a scratch copy
+
+- **Three of 24 mutants survived the first test version:** an unfenced send-row write (the stale-pass test did
+  not check the old send row or the pause after the late writes), the hourly cap not counting `sending` rows
+  (only a timing-dependent race test covered it), and pending work counted as "held" at once (no young pending
+  run in the counts test). Each test was strengthened; the rerun killed all 24. Lesson (again): a test that
+  passes is not a test that checks; the mutation run is what tells them apart.
+- **Slip:** building the repo copy for the mutation run, the author (me) copied `.env` (it holds the API key)
+  into the session scratchpad, out of habit, though the tests read env vars only. Removed within the same
+  command sequence, never printed or read. Rule kept: the copy gets tracked files only.
+
+## 2026-12-07 — PR 9a review (Sonnet, ~165 mutants of its own)
+
+Verdict on the core: at-most-once holds — no sequence made the sender send one notification twice (overlapping
+passes, kill after claim, cancellation mid-send and mid-record, late outcomes after a sweep and a resend). The
+weak part was what the tests pin down: the whitelist, the escaping oracle and the token-in-logs guard.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | A late `delivered` after the owner's `resend` left the notification `queued`: the next pass sent a known-delivered message again | **Real bug** | A fenced `delivered` also moves `queued` → `sent` while `current_send_id` is this send (a claim rebinds it); test |
+| 2 | Closed notifications cancelled one by one inside the claim, under the lock, unbounded: ~8000 would outlive arq's 60 s and stall the queue for good; no DB timeouts, so "a pass ends in 50 s" was not guaranteed; a cancel mid-record lost a delivery | **Real bug** | One bulk UPDATE before the gate; `transaction_timeout` 4 s on every sender transaction (30 + 4 + 20 + 4 < 60, pinned by a test); `record` shielded from cancellation; tests for each |
+| 3 | The escaping test's oracle imported `LINK_CHARS` from the code: removing `@` or `/` passed; cut lengths, whitespace collapse, hidden-character sets unpinned | Test gap (security) | Expected set written out, one test per character; lengths, NFKC, whitespace, `Co`/`Cn` pinned |
+| 4 | "No token in logs" tested nothing: alembic's `fileConfig` disables httpx's logger in the test session; the `from None` check passed `from exc` too (my `or`) | Test gap (security) | Test re-enables the loggers; logger level asserted; `__cause__ is None` and a printed traceback checked |
+| 5 | The "certainly not delivered" whitelist could widen (`WriteTimeout`, `NetworkError`) with CI green; 404 and the 429 default unpinned | Test gap | Every httpx transport error class listed with its verdict; every API status pinned |
+| 6 | Gate and pause arithmetic unpinned (cap counting `unknown`, GREATEST, 30 min ceiling, sweep at 60 s, deadline, spacing over rejected, cancellation swallowed) | Test gap | A test each; the spec numbers pinned in one test |
+| 7 | `https://evil.com\@good.com/x`: urlsplit says good.com, a browser goes to evil.com; fullwidth `＠ ／` passed defang | **Real (security)** | Backslash and any userinfo refused (stricter than the spec's "show the real host"); NFKC before defang |
+| 8 | Huge or negative `retry_after` crashed the pass or hammered Telegram | NIT | Clamped to [1 s, 1 h] |
+| 9 | A systematic 400 fails the whole queue in a pass | Design | Card 0012; recovery is `resend --failed` |
+| 10 | Enqueue/ops mutants surviving (reopen while closed, rejected send blocking reopen, closed or pre-SINCE vacancies counted, `since` boundary, resend of cancelled) | Test gap | Tests added; `matching[-1]` vs `[0]` is equivalent (one run per hash) |
+| 11 | The latest-run approximation misses a vacancy whose rules run is stuck, for as long as it is stuck; summaries pile up across a multi-day pause | NIT | Accepted, written into decisions.md |
+| 12 | Nothing in the schema stops two `sending` rows for one notification | NIT | Partial unique index |
+
+After the fixes: 68 mutants on a copy (the first 24 plus the review's survivors); two survived the first rerun
+— the new transaction timeout and the 3800 cut (unreachable for vacancy text: the field limits keep it under
+~2700) — both now have tests. The per-row "closed since the bulk cancel" fallback was removed instead of
+tested: it covered a millisecond window and its worst case is one message about a just-closed vacancy.
+Also found while fixing: the render tests held literal U+202E / U+200B characters (the editor tool turned
+`\u` escapes into the characters) — a Trojan-Source pattern in a public repo; now escapes.
+The final rerun then hung for 80 minutes on the "no transaction timeout" mutant: the test waited on the held
+lock with nothing to bound it, so the regression it guards would hang CI rather than fail it. The test now
+wraps the claim in `asyncio.timeout(TXN_TIMEOUT_S + 3)`, and the mutation runner has a per-mutant timeout.
+Lesson: a test of a timeout needs its own outer bound.

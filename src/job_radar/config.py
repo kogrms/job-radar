@@ -1,5 +1,6 @@
 """Settings from environment variables (and `.env` for local runs)."""
 
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -50,6 +51,14 @@ class Settings(BaseSettings):
     eligibility_shadow_salt: str = "eligibility-shadow-v1"
     eligibility_reasoning_effort: str | None = "low"
     eligibility_max_output_tokens: int = 2000  # as in the held-out eval
+
+    # Telegram notifications (docs/specs/week-2.md, PR 9). The crons send nothing unless the token, the owner
+    # id and NOTIFY_SINCE are all set and the chain has eligibility_llm. NOTIFY_SINCE: only vacancies first
+    # seen at or after it are notified; lowering it later releases older ones as `backlog`.
+    telegram_bot_token: SecretStr | None = None
+    telegram_owner_id: int | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    notify_since: datetime | None = None
 
     # Private data (past decisions, vacancy texts, labels). Never copied into the repo; unset in CI.
     private_dir: Path | None = None

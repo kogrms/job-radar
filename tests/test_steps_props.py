@@ -99,7 +99,7 @@ async def _check_invariants(db: AsyncEngine, steps: Any) -> None:
         for v in vacancies:
             if v.closed_at is not None:
                 continue
-            desired = await steps._desired(session, v)
+            desired = await steps.desired_inputs(session, v)
             assert set(desired) == {s.name for s in steps.chain}, "liveness: full chain derivable"
             for name, inp in desired.items():
                 run = by_key.get((v.id, name, inp.hash))
@@ -114,7 +114,10 @@ def test_any_interleaving_of_fetches_crashes_and_drains_converges(db_url: str, o
         try:
             async with db.begin() as conn:
                 await conn.execute(
-                    text("TRUNCATE llm_calls, step_runs, vacancy_events, vacancies, boards RESTART IDENTITY")
+                    text(
+                        "TRUNCATE notification_sends, notifications, llm_calls, step_runs,"
+                        " vacancy_events, vacancies, boards RESTART IDENTITY"
+                    )
                 )
             chain = [FakeStep("fa"), FakeStep("fb")]
             steps = make_steps(db, chain=chain, attempt_cap=100, backoff_base_seconds=0)

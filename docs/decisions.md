@@ -462,3 +462,79 @@ Rules frozen (sha256 `3ae7d1a7…`, same as at sampling and in commit d59da27), 
   sol: 8/8 correct, valid on the first attempt ($0.008). Known limit, pinned by a test: a text can plant the
   word it wants quoted (the pasted-JSON fixture contains "Serbia"), so the evidence check cannot stop an obeyed
   injection there; only the model not obeying does.
+
+## 2026-12-07 — PR 9a: notifications through an outbox, sent at most once
+
+**Context.** PR 8 left a decision per vacancy in `step_runs`. The owner should get one Telegram message per
+vacancy the policy shows, plus an unfiltered sample of the rest, so that his labels (PR 10) measure recall.
+Spec: docs/specs/week-2.md, PR 9, draft 10 (approved 2026-12-06 after the at-most-once reset).
+
+**Decision.**
+- **An outbox, not a `notify` step.** Drafts 3–4 made sending a pipeline step. A step is re-run on a version
+  bump, skipped and revived when a board flaps, and reclaimed after a lease expires: each of those is a second
+  message or a lost one. A cron (`enqueue_notifications`) turns the current `done` decision into one
+  `notifications` row per vacancy, ever (a unique key); the decision snapshot in it never changes, so the label
+  is about what was shown. A second cron sends.
+- **At most once.** The sender claims a send in one transaction (advisory lock, gate, `FOR UPDATE OF n SKIP
+  LOCKED`, a `sending` send row), sends with no transaction open under a 20 s deadline, and records the outcome
+  fenced on the send id. Certainly-not-delivered is a closed list: 429; 401 / 403 / 404 / 400 "chat not found"
+  (global: pause, back to the queue, never counted against the message); any other 400 (`failed`); no
+  connection made. Everything else — every 5xx, read errors, timeouts, a broken body, any other exception, a
+  dead pass (swept after 60 s) — is `unknown` and is never resent by the sender.
+- **The client is ~100 lines of httpx**, not aiogram (brings aiohttp, pins `pydantic<2.15`) or
+  python-telegram-bot (a framework for five calls). Its errors carry the method, status and Telegram's
+  description only, raised `from None`; any non-httpx exception is wrapped too; httpx's request logging is held
+  at WARNING. A test runs a pass through every failure kind and finds the token in no log line and no column.
+
+**What we gave up.** A message whose outcome is unknown may never arrive. The cost is bounded and visible:
+`job-radar notifications status` lists `unknown` rows, `resend` queues them again, and an outage makes at most
+one `unknown` per pause step (60 s doubling to 30 min; tested over a 10-minute 5xx outage: 4). At-least-once
+would have needed resends of unknown sends, a copy bound, probing and versioned edits of several copies; five
+review rounds kept finding holes in that machinery (agent-log, 2026-12-06).
+
+**Where PR 9a departs from the spec, and why:**
+- **Split.** The spec moves the bot process to its own PR past ~1500 lines; PR 9a is ~2600 with tests, so
+  `/start`, `/status`, setup mode and polling are PR 9b. Until then `job-radar notifications status` shows what
+  `/status` will.
+- **404 joins the global pauses.** Telegram answers 404 for a wrong token or API base; it processed nothing,
+  so `unknown` (the spec's default for unlisted answers) would only have filled the list with false alarms.
+- **"Without a decision" is counted from the latest non-skipped run per step**, not the exact current input:
+  one SQL query instead of walking the chain for every open vacancy each minute (most of them settled `no`).
+  A vacancy whose content just changed can be miscounted for a minute. Failures count at once; pending work
+  and missing runs only after an hour. The enqueue itself does check the exact input hash (tested: a stale
+  `yes` is not enqueued). The counts are stored in `sender_state` for `/status`.
+- **A swept send doubles the pause too**, like any `unknown`: a worker that dies on every send would
+  otherwise turn the whole queue into `unknown` rows, one a minute.
+- **The spacing wait is capped at 1.1 s**, so a clock that jumps back cannot stall a pass.
+- `Engine._desired` is public as `desired_inputs` (the enqueue computes the current input with the worker's
+  own chain); its behaviour is unchanged.
+
+**Engine fix on the way.** A worker whose chain lacked a step (no API key) claimed that step's rows, raised
+`KeyError` on each and burned their attempts until they failed as exhausted; low-id rows of missing steps
+also filled every batch. All three claim statements now filter `step IN :chain` (tested both ways).
+
+**After the review (same day; agent-log, PR 9a review):**
+- A late `delivered` also closes a notification the owner re-queued with `resend` while it still points at
+  that send; otherwise the sender would send a message it knows was delivered.
+- Closed notifications are cancelled in one statement before the gate, not row by row inside the claim (a
+  long closed backlog could outlive arq's timeout and stall the queue for good).
+- Every sender transaction runs under Postgres 17's `transaction_timeout` (4 s, lock waits included), so a
+  pass is bounded: 30 s of claims + 4 + 20 s send + 4 < 60. Recording the outcome is shielded from
+  cancellation: a pass killed after Telegram answered still writes `delivered`.
+- **Departure: a URL with any userinfo or a backslash is not shown** ("(no link)"). The spec showed the real
+  host after `urlsplit`; but `urlsplit` and browsers disagree on `\` (`https://evil.com\@good.com` is
+  good.com to Python, evil.com to a browser), and job links never carry userinfo. Untrusted fields are
+  NFKC-normalized before escaping (fullwidth `@` and `/`).
+- `retry_after` is clamped to [1 s, 1 h]; a partial unique index allows one `sending` row per notification.
+- The latest-run approximation has one more blind spot than stated above: a vacancy whose rules run is stuck
+  `pending` behind a stale `done` decision is neither enqueued nor counted for as long as it is stuck (rules
+  runs are free and fast, so this needs a broken worker). A sender paused for days sends one summary per
+  missed date when it resumes. Both accepted.
+- A systematic 400 fails the whole queue in one pass: docs/tasks/0012.
+
+**Verification.** 76 new tests (with parametrized cases) at first, more after the review against real Postgres with a fake Telegram (`httpx.MockTransport`) and a fake
+clock, then 24 mutants on a copy of the repo (removing the fence, resending 5xx, dropping the sweep, the lock,
+the Belgrade time zone, the 30 s stop, the doubling, the word joiners …): all killed, three only after the
+tests were strengthened (agent-log). After the review: 68 mutants, the first 24 plus the ones that survived
+the reviewer's run; all killed. The real-bot check (`job-radar bot test-message`) waits for the owner's
+token.

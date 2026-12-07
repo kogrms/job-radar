@@ -510,3 +510,12 @@ matters. 19 edge findings, all closed in draft 10:
 | 17 | No API base URL for the fake server; compose env | Real | `TELEGRAM_API_BASE`; compose lists |
 | 18 | PR 9 size | Risk | CLI listed; bot process splits off past ~1500 lines |
 | 19 | k = 0 bound vs Garwood | NIT | Stated as a deliberate choice |
+
+## 2026-12-06 — Commit made over a failing test: exit code masked by `| tail`
+
+Committing the approved draft 10 (c4d6255, docs only), the author (me) ran the checks as
+`uv run pytest -q 2>&1 | tail -1 && git commit ...`. The pipe's status is `tail`'s, so the chain went on although
+the summary line said one test failed. The commit touched no code and six later full runs passed (CI green too),
+so the failure is a flaky test, not a regression — but its name was cut off by `tail -1` and is unknown. Rule added
+to CLAUDE.md: never pipe a check into `tail`/`grep`/`head` in a chain; run it unpiped or under `pipefail`. The
+flaky test: card 0011.

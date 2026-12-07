@@ -619,3 +619,15 @@ grace. Three survived the first rerun, each pointing at something real:
 - "409 run not reset after a success" passed by coincidence: both versions stopped on the same backoff
   step. The test now has quiet polling between the two runs of conflicts.
 After that: 59 of 59 killed.
+
+## 2026-12-07 — PR 10a: a test reset hid a real stall
+
+- **What happened:** after adding `sender_state.last_edit_at`, half the suite suddenly sent nothing. The test
+  reset did not clear the new column, so one test's next-morning time leaked into the others as a "last edit"
+  in the future. The leak was a test bug (reset fixed); what it exposed was real: the 9a sender's spacing check
+  waited on every claim while the last mark was in the future, so a clock that went back would stop all
+  sending. decisions.md (9a) had claimed the 1.1 s cap prevented exactly that; no test checked it. Fixed and
+  tested. Lesson: a claim about failure behaviour in decisions.md needs a test (the CLAUDE.md rule) — this one
+  slipped through two reviews because it read as obviously true.
+- **Mutants:** 37 on a copy; all killed on the first run (the edit, why and copy tests were written against
+  the mutant list before it ran).

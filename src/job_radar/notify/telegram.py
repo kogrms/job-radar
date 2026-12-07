@@ -103,15 +103,49 @@ class TelegramClient:
             retry_after=retry_after if isinstance(retry_after, int) else None,
         )
 
-    async def send_message(self, chat_id: int, text: str) -> dict[str, Any]:
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        reply_to: int | None = None,
+    ) -> dict[str, Any]:
         """Plain text (no parse mode), link previews off. Returns the sent message."""
-        result = await self.call(
-            "sendMessage",
-            {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}},
-        )
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }
+        if reply_markup is not None:
+            params["reply_markup"] = reply_markup
+        if reply_to is not None:
+            params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        result = await self.call("sendMessage", params)
         if not isinstance(result, dict) or not isinstance(result.get("message_id"), int):
             raise TelegramBadResponse("sendMessage", "result without a message_id")
         return result
+
+    async def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, *, reply_markup: dict[str, Any]
+    ) -> None:
+        """Always with the keyboard: an edit without `reply_markup` would remove it."""
+        await self.call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "link_preview_options": {"is_disabled": True},
+                "reply_markup": reply_markup,
+            },
+        )
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        params: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            params["text"] = text
+        await self.call("answerCallbackQuery", params)
 
     async def get_updates(
         self, offset: int | None, *, timeout_s: int, read_timeout_s: float, allowed_updates: list[str]

@@ -39,6 +39,8 @@ LLM_CALL_ROLES = ("primary", "shadow")
 NOTIFICATION_KINDS = ("filtered", "sample", "summary")
 NOTIFICATION_STATUSES = ("queued", "sending", "sent", "unknown", "failed", "cancelled_closed")
 SEND_STATUSES = ("sending", "delivered", "rejected", "unknown")
+DECISION_ACTIONS = ("apply", "skip", "reason", "why")
+SKIP_REASONS_HUMAN = ("location", "stack", "seniority", "company", "other")
 
 
 class Base(DeclarativeBase):
@@ -265,6 +267,12 @@ class NotificationSend(Base):
         Index("ix_notification_sends_started_at", "started_at"),
         Index("ix_notification_sends_notification", "notification_id"),
         Index("ix_notification_sends_sending", "status", postgresql_where=text("status = 'sending'")),
+        # The sender's repair query (PR 10): delivered sends whose message shows an older decision.
+        Index(
+            "ix_notification_sends_edit_due",
+            "id",
+            postgresql_where=text("status = 'delivered' AND edited_version < edit_version AND NOT edit_dead"),
+        ),
         # At most one send in flight per notification: backs the claim's fencing in the schema.
         Index(
             "uq_notification_sends_one_sending",
@@ -283,6 +291,13 @@ class NotificationSend(Base):
     text: Mapped[str | None] = mapped_column(Text)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     error: Mapped[str | None] = mapped_column(Text)  # what Telegram or the transport said; never a URL
+    # Edits (PR 10): every decision event bumps `edit_version` on each delivered send of its notification;
+    # `edited_version` is the version of the last edit that landed (set to what that edit rendered, never to
+    # the current value, so a stale edit landing late leaves the send behind and the sender redoes it).
+    edit_version: Mapped[int] = mapped_column(default=0, server_default="0")
+    edited_version: Mapped[int] = mapped_column(default=0, server_default="0")
+    edit_errors: Mapped[int] = mapped_column(default=0, server_default="0")
+    edit_dead: Mapped[bool] = mapped_column(default=False, server_default="false")
 
 
 class SenderState(Base):
@@ -301,3 +316,33 @@ class SenderState(Base):
     # Vacancies without a decision, by cause, as of the last enqueue pass (read by /status).
     undecided: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     undecided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The sender's last repair edit (PR 10): claims and edits share the 1.1 s spacing.
+    last_edit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DecisionEvent(Base):
+    """Every tap on a notification's buttons (docs/specs/week-2.md, PR 10). Append-only: nothing is updated
+    or deleted; the label is derived by the `human_decisions` view. `update_id` is unique so a re-delivered
+    Telegram update records nothing; the order of events is the serial `id` (Telegram restarts `update_id`
+    at random after a quiet week). A reason after an apply, or with no skip before it, is kept `ignored`."""
+
+    __tablename__ = "decision_events"
+    __table_args__ = (
+        CheckConstraint(f"action IN {DECISION_ACTIONS!r}", name="action_known"),
+        CheckConstraint(
+            f"(action = 'reason' AND reason IN {SKIP_REASONS_HUMAN!r})"
+            " OR (action != 'reason' AND reason IS NULL)",
+            name="reason_fields",
+        ),
+        UniqueConstraint("update_id"),
+        Index("ix_decision_events_notification", "notification_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    notification_id: Mapped[int] = mapped_column(ForeignKey("notifications.id"))
+    send_id: Mapped[int] = mapped_column(ForeignKey("notification_sends.id"))
+    action: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(String(16))
+    update_id: Mapped[int] = mapped_column(BigInteger)
+    ignored: Mapped[bool] = mapped_column(default=False, server_default="false")
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

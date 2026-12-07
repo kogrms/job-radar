@@ -29,7 +29,7 @@ def test_kill_9_mid_step_recovers_within_the_budget(db_url: str) -> None:
             async with db.begin() as conn:
                 await conn.execute(
                     text(
-                        "TRUNCATE notification_sends, notifications, llm_calls, step_runs,"
+                        "TRUNCATE decision_events, notification_sends, notifications, llm_calls, step_runs,"
                         " vacancy_events, vacancies, boards RESTART IDENTITY"
                     )
                 )

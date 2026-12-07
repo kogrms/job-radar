@@ -28,6 +28,7 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, Opera
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from job_radar.llm.ledger import Ledger
+from job_radar.notify.hitl import SendInFlight, TapResult, parse_callback, record_edit, record_tap
 from job_radar.notify.ops import outbox_status, status_lines
 from job_radar.notify.render import HIDDEN_CATEGORIES
 from job_radar.notify.telegram import (
@@ -103,6 +104,8 @@ def classify(exc: BaseException) -> tuple[Kind, float | None]:
     if isinstance(exc, OperationalError | InterfaceError | DisconnectionError):
         return "transient", None
     if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return "transient", None
+    if isinstance(exc, SendInFlight):  # the sender records the outcome within seconds
         return "transient", None
     if isinstance(exc, OSError):  # TimeoutError too; asyncpg raises ConnectionRefusedError unwrapped
         return "transient", None
@@ -261,7 +264,7 @@ class Bot:
         if "message" in update:
             await self._on_message(update["message"])
         elif "callback_query" in update:
-            await self._on_callback(update["callback_query"])
+            await self._on_callback(update["callback_query"], update["update_id"])
         else:
             log.info("update %s of another kind ignored", update.get("update_id"))
 
@@ -304,7 +307,7 @@ class Bot:
         else:
             await self._reply(HELP_TEXT)
 
-    async def _on_callback(self, callback: object) -> None:
+    async def _on_callback(self, callback: object, update_id: int) -> None:
         if not isinstance(callback, dict) or not isinstance(callback.get("from"), dict):
             raise MalformedUpdate("callback without a sender")
         user, message = callback["from"], callback.get("message")
@@ -317,8 +320,45 @@ class Bot:
                 escape(chat.get("type") if isinstance(chat, dict) else None),
             )
             return
-        # PR 9 sends no buttons; taps are PR 10.
-        raise UnknownCallback(f"callback data {escape(callback.get('data'))}")
+        tap = parse_callback(callback.get("data"))
+        message_id = message.get("message_id") if isinstance(message, dict) else None
+        if tap is None:
+            raise UnknownCallback(f"callback data {escape(callback.get('data'))}")
+        if not isinstance(message_id, int) or not isinstance(callback.get("id"), str):
+            raise MalformedUpdate("callback without a message id or a query id")
+        assert self.owner_id is not None
+        async with self.sessionmaker() as session, session.begin():
+            result = await record_tap(
+                session,
+                tap=tap,
+                update_id=update_id,
+                chat_id=self.owner_id,
+                message_id=message_id,
+                now=self.clock(),
+            )
+        if tap.action == "why":
+            await self.client.send_message(self.owner_id, result.text, reply_to=message_id)
+            answer = None
+        else:
+            await self._edit(result)
+            answer = "Saved; the vacancy is closed" if result.closed else "Saved"
+        # Last: a failure above retries the whole update, and every step is idempotent.
+        await self.client.answer_callback_query(callback["id"], answer)
+
+    async def _edit(self, result: TapResult) -> None:
+        """Edit the tapped message at any hour. A failure is left to the sender's repair (it needs nothing
+        from this update), so it never holds the bot."""
+        error: BaseException | None = None
+        try:
+            await self.client.edit_message_text(
+                result.chat_id, result.message_id, result.text, reply_markup=result.markup
+            )
+        except Exception as exc:
+            error = exc
+        async with self.sessionmaker() as session, session.begin():
+            outcome = await record_edit(session, result.send_id, result.version, error)
+        if error is not None:
+            log.warning("edit of send %s: %s -> %s", result.send_id, _describe(error), outcome)
 
     async def status_text(self) -> str:
         async with self.sessionmaker() as session:

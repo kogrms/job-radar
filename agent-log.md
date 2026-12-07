@@ -23,6 +23,7 @@ the review) are not escapes.
 | 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
 | 2026-12-07 | 9b bot process | Sonnet 5.5 | 7 | 0 | 5 | 2 | 0 | 0 known |
 | 2026-12-07 | 10a buttons, events, edits | Sonnet 5.5 | 7 | 1 | 4 | 2 | 0 | 0 known |
+| 2026-12-07 | 10b recall report | Sonnet 5.5 | 5 | 1 | 3 | 1 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -683,3 +684,21 @@ path had a test); test added, 54 of 54 killed.
   CLAUDE.md rule already covers it ("a check's exit code is the verdict"); the slip was not the rule but
   wrapping the gate in an `echo` for readability. Now: `gate [allowlist] && git commit`, with the exit code
   shown only after the chain, never inside it.
+
+## 2026-12-07 — PR 10b review (Sonnet; scipy outside the repo for an independent check)
+
+Verdict: the statistics are right (Garwood limits equal the chi-square relation to 4e-9 up to k = 5000; the
+mapping, the k = 0 bound, the estimator, the window and DST all as specified). The tests were weaker than
+they looked.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | The coverage simulation (>= 93%) cannot fail on a too-narrow interval: real coverage is 98-100%, a nominal 85% interval passes | Test gap | Kept as the spec wrote it; limits pinned to chi-square values at k = 5, 30, 200, 1000 to 1e-6 |
+| 2 | No answered sample + TP > 0 printed "recall >= 54%" from no evidence | **Real (wrong output)** | "No estimate" until a sampled notification is answered; tested |
+| 3 | The summary filter untested (a summary's NULL rate would read as "p changed", exit 2) | Test gap | A summary in the test window |
+| 4 | Bisection tolerance unpinned (1e-3 passed) | Test gap | The 1e-6 chi-square test |
+| 5 | p = 0 or 1 crashes `estimate`; TP = 0 reads "0%-0%" as if certain | NIT | Rate checked; TP = 0 worded as what it is |
+
+Lesson: a simulation threshold taken from a spec ("covers in >= 93%") checks that an interval is not absurd,
+not that it is right; for a conservative interval the spec's number leaves room for a wrong one. The
+numbers that pin an interval are exact reference values.

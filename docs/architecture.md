@@ -85,6 +85,9 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1â€
   `human_decisions` view (current decision, its reason, the first decision for recall). Messages are edited by
   rebuilding them from state, so edits are idempotent; the bot edits right after a tap, and the sender repairs
   any message whose edit did not land, inside the sending window, one edit per claim slot.
+- **Recall (PR 10b).** `job-radar report recall --since DATE`: TP from the filtered part, missed positives
+  estimated from the unfiltered sample (k / p), an exact Poisson interval; everything not answered is shown
+  beside the estimate, never in it.
 
 ## Data
 

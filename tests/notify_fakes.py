@@ -2,7 +2,8 @@
 
 `FakeTelegram` plays one scripted action per sendMessage call (then answers ok) and keeps every message that
 "arrived", so a test counts what the owner would see — including messages Telegram delivered before failing
-the response.
+the response. `getUpdates` keeps Telegram's offset rule: a call with `offset` drops (confirms) every pending
+update below it; without one, every pending update comes back.
 """
 
 import asyncio
@@ -50,6 +51,14 @@ class FakeTelegram:
     urls: list[str] = field(default_factory=list)
     clock: FakeClock | None = None
     next_message_id: int = 1000
+    updates: list[dict[str, Any]] = field(default_factory=list)  # pending on Telegram's side
+    poll_script: list[Action] = field(default_factory=list)  # per getUpdates call, then "updates"
+    webhook_script: list[Action] = field(default_factory=list)  # per deleteWebhook call, then ok
+    # Every call: (method, params, httpx timeout extension).
+    requests: list[tuple[str, dict[str, Any], dict[str, Any]]] = field(default_factory=list)
+
+    def methods(self) -> list[str]:
+        return [m for m, _, _ in self.requests]
 
     def client(self, **kwargs: Any) -> TelegramClient:
         return TelegramClient(
@@ -65,10 +74,43 @@ class FakeTelegram:
         }
         return httpx.Response(200, json={"ok": True, "result": message})
 
+    @staticmethod
+    def _error(action: Action, request: httpx.Request) -> httpx.Response:
+        if action == "connect_error":
+            raise httpx.ConnectError("connection refused", request=request)
+        if action == "raise":
+            raise RuntimeError(f"unexpected failure for {request.url}")
+        _, code, description, retry_after = action
+        body: dict[str, Any] = {"ok": False, "error_code": code, "description": description}
+        if retry_after is not None:
+            body["parameters"] = {"retry_after": retry_after}
+        return httpx.Response(code, json=body)
+
+    def _get_updates(self, request: httpx.Request, params: dict[str, Any]) -> httpx.Response:
+        action = self.poll_script.pop(0) if self.poll_script else "updates"
+        if action == "not_a_list":
+            return httpx.Response(200, json={"ok": True, "result": {"update_id": 1}})
+        if action != "updates":
+            return self._error(action, request)
+        offset = params.get("offset")
+        if offset is not None:
+            self.updates = [u for u in self.updates if u["update_id"] >= offset]
+        return httpx.Response(200, json={"ok": True, "result": list(self.updates)})
+
     async def _handle(self, request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
         params = json.loads(request.content)
-        self.calls.append(params)
         self.urls.append(str(request.url))
+        self.requests.append((method, params, dict(request.extensions.get("timeout", {}))))
+        if method == "getUpdates":
+            return self._get_updates(request, params)
+        if method == "deleteWebhook":
+            action = self.webhook_script.pop(0) if self.webhook_script else "ok"
+            if action != "ok":
+                return self._error(action, request)
+            return httpx.Response(200, json={"ok": True, "result": True})
+        assert method == "sendMessage", method
+        self.calls.append(params)
         action = self.script.pop(0) if self.script else self.default
         if action == "ok":
             self.arrived.append(params["text"])

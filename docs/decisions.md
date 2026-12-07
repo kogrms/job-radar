@@ -538,3 +538,69 @@ the Belgrade time zone, the 30 s stop, the doubling, the word joiners …): all 
 tests were strengthened (agent-log). After the review: 68 mutants, the first 24 plus the ones that survived
 the reviewer's run; all killed. The real-bot check (`job-radar bot test-message`) waits for the owner's
 token.
+
+## 2026-12-07 — PR 9b: the bot process
+
+**Context.** PR 9a left the outbox and the sender; the owner could see the queue only through the CLI. Spec:
+docs/specs/week-2.md, PR 9, "The bot process" (the split is noted there).
+
+**Decision.**
+- **A `bot` compose service** running `job-radar bot run`: long polling (`getUpdates` 50 s, read timeout 60 s,
+  `message` and `callback_query` only, `deleteWebhook` first), no published port, the database and Telegram
+  settings only (no OpenAI key, Redis or Langfuse; a test reads compose.yml). It handles SIGTERM itself: as
+  PID 1 in a container it would otherwise ignore it until docker kills it.
+- **Owner-only.** A message counts only if it is from `TELEGRAM_OWNER_ID`, in a private chat whose id is the
+  owner's, and not forwarded; each of the three checks is pinned by its own case. Everything else is ignored
+  with a log line whose names are escaped (`\uXXXX` for control, format and separator characters, 64 chars).
+  Without an owner id the bot is in setup mode: it answers nobody and logs the id of whoever sends `/start`.
+- **`/status` and `job-radar notifications status` print the same text**: counts by status, a live pause and
+  its reason (defanged: it may quote Telegram), the oldest queued age, vacancies without a decision by cause,
+  the newest 20 `unknown` and `failed` ids with the resend command, and today's LLM spend against the cap.
+- **Failures** follow the spec: transient faults (network, Telegram 5xx and 429, the database unreachable)
+  are retried in place with backoff from 1 s to 60 s, so the offset does not move and a crash re-delivers the
+  update; deterministic ones get three tries and are skipped with an error line; "query is too old" and
+  "message is not modified" count as handled. The offset is unset at start and after 6 days without updates.
+
+**Where PR 9b departs from the spec, and why:**
+- **401 and 404 stop the bot** like 409 (exit 3 with a message naming the setting to check). The spec named
+  only 409; a wrong token or API base is not fixed by retrying, and a loop of warnings would hide it.
+- **Any unexpected exception is deterministic** (three tries, then skipped), not only malformed updates and
+  unknown callback data: a bug in a handler must not stop the bot from reading later updates. Database errors
+  count as transient only when they mean "unreachable" (`OperationalError`, `InterfaceError`, a dropped
+  connection, `OSError`: asyncpg raises `ConnectionRefusedError` unwrapped, tested against a closed port).
+- **Plain text from the owner gets the command list**, so a message to the bot never goes unanswered.
+- **"A restart re-delivers an unconfirmed tap → one event" waits for PR 10**, which adds taps and
+  `decision_events`. PR 9b tests the part it owns: an update answered but not yet confirmed comes back after
+  a restart, a confirmed one does not.
+- **No restart policy** on `bot`, as on `worker`: a stopped bot (another poller, a wrong token) stays stopped
+  with its reason in `docker compose logs bot` instead of restarting into the same error.
+
+**Two test-harness fixes on the way.** `migrations/env.py` keeps existing loggers enabled: the test session
+migrates in-process, and alembic's `fileConfig` default silenced every logger imported before it — the
+bot's, httpx's — so log assertions saw nothing (9a's token test had worked around it). And a new test fails
+on any invisible character (`Cc Cf Co Cs Cn Zl Zp`) in tracked code, docs and config; it found a literal
+word joiner in `render.py`, now written `\u2060`. `evals/` is skipped: its injection fixtures hold such characters on
+purpose.
+
+**Verification.** 31 bot tests (a fake Telegram that keeps the offset rule, a fake clock, real Postgres for
+`/status`), then 38 mutants on a copy (the owner checks one by one, the 6-day boundary, each failure class,
+the backoff cap, the 429 cap, in-place retries, the polling parameters, the status text, the compose
+environment): 33 killed at first; the survivors were two owner checks hidden behind the third, an untested
+`from None`, the order of listed ids and setup mode's quietness — tests added, 38 of 38 killed. The container
+was started against a closed port with a dummy token: it retried with backoff, logged no token, and stopped
+on `docker stop` within a second with exit 0. The real-bot check waits for the owner's token.
+
+**After the review (same day; agent-log, PR 9b review).** No behaviour defect was found; the fixes are tests
+and one change of behaviour:
+- **Departure: a 409 is retried for 2 minutes before it stops the bot.** On `docker compose up` the replaced
+  bot's last long poll can stay open for up to 50 s, and with no restart policy a bot that exited on the
+  first 409 would stay down until noticed. Two minutes of continuous 409s still means a second poller, and
+  stops it with the message as before.
+- `bot run` ends quietly (exit 0) only when its own signal handlers cancelled it; any other cancellation is
+  passed on. The process is now tested for real: SIGTERM and SIGINT → exit 0, a 401 from a local server →
+  exit 3, no token in its output.
+- The client's own httpx log level is tested in a fresh process. Before, importing langfuse set it as a
+  side effect, so the token test passed even without the client's setting.
+- The failure classes are pinned by one table test; every log line built from a stranger's input is tested
+  with a hostile name.
+- 59 mutants (the first 38, the reviewer's survivors, the 409 grace): all killed.

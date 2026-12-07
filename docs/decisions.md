@@ -589,3 +589,18 @@ environment): 33 killed at first; the survivors were two owner checks hidden beh
 `from None`, the order of listed ids and setup mode's quietness — tests added, 38 of 38 killed. The container
 was started against a closed port with a dummy token: it retried with backoff, logged no token, and stopped
 on `docker stop` within a second with exit 0. The real-bot check waits for the owner's token.
+
+**After the review (same day; agent-log, PR 9b review).** No behaviour defect was found; the fixes are tests
+and one change of behaviour:
+- **Departure: a 409 is retried for 2 minutes before it stops the bot.** On `docker compose up` the replaced
+  bot's last long poll can stay open for up to 50 s, and with no restart policy a bot that exited on the
+  first 409 would stay down until noticed. Two minutes of continuous 409s still means a second poller, and
+  stops it with the message as before.
+- `bot run` ends quietly (exit 0) only when its own signal handlers cancelled it; any other cancellation is
+  passed on. The process is now tested for real: SIGTERM and SIGINT → exit 0, a 401 from a local server →
+  exit 3, no token in its output.
+- The client's own httpx log level is tested in a fresh process. Before, importing langfuse set it as a
+  side effect, so the token test passed even without the client's setting.
+- The failure classes are pinned by one table test; every log line built from a stranger's input is tested
+  with a hostile name.
+- 59 mutants (the first 38, the reviewer's survivors, the 409 grace): all killed.

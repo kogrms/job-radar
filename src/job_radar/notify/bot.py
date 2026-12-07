@@ -12,7 +12,9 @@ idempotent (commands read; taps, in PR 10, are keyed by `update_id`). Failures:
 - deterministic (a malformed update, unknown callback data, any other error): 3 tries, then skipped with an
   error line;
 - harmless 400s ("query is too old", "message is not modified"): handled;
-- fatal (409: another poller; 401 / 404: wrong token or API base): the process stops with a clear message.
+- fatal (401 / 404: wrong token or API base; 409, another poller, once it has lasted 2 minutes): the process
+  stops with a clear message. A 409 is waited out first: after a redeploy the replaced container's long poll
+  can still be open for up to 50 s.
 """
 
 import asyncio
@@ -48,6 +50,7 @@ DETERMINISTIC_TRIES = 3
 BACKOFF_BASE_S = 1.0
 BACKOFF_MAX_S = 60.0
 RETRY_AFTER_MAX_S = 60
+CONFLICT_GRACE = timedelta(minutes=2)  # > POLL_TIMEOUT_S: a replaced bot's last long poll
 HARMLESS_400 = ("query is too old", "message is not modified")
 NAME_CHARS = 64
 
@@ -101,14 +104,20 @@ def classify(exc: BaseException) -> tuple[Kind, float | None]:
         return "transient", None
     if isinstance(exc, DBAPIError) and exc.connection_invalidated:
         return "transient", None
-    if isinstance(exc, OSError | TimeoutError):  # asyncpg raises ConnectionRefusedError unwrapped
+    if isinstance(exc, OSError):  # TimeoutError too; asyncpg raises ConnectionRefusedError unwrapped
         return "transient", None
     return "deterministic", None
 
 
+def _is_conflict(exc: BaseException) -> bool:
+    return isinstance(exc, TelegramAPIError) and exc.status == 409
+
+
 def _fatal_message(exc: BaseException) -> str:
-    if isinstance(exc, TelegramAPIError) and exc.status == 409:
-        return f"another process is polling this bot ({exc}): stop it before starting this one"
+    if _is_conflict(exc):
+        return (
+            f"another process has been polling this bot for 2 minutes ({exc}): stop it, then start this one"
+        )
     return f"Telegram rejected the bot ({exc}): check TELEGRAM_BOT_TOKEN and TELEGRAM_API_BASE"
 
 
@@ -155,6 +164,7 @@ class Bot:
         self.sleep = sleep
         self.offset: int | None = None  # unset at start: Telegram sends every unconfirmed update
         self.last_update_at: datetime | None = None
+        self._conflict_since: datetime | None = None  # first 409 of the current run of them
 
     async def run(self) -> None:
         await self.start()
@@ -196,15 +206,26 @@ class Bot:
         delay = BACKOFF_BASE_S
         while True:
             try:
-                return await call()
+                result = await call()
             except Exception as exc:
                 kind, hint = classify(exc)
+                if kind == "fatal" and _is_conflict(exc) and self._conflict_is_young():
+                    kind = "transient"
                 if kind == "fatal":
                     raise BotStopped(_fatal_message(exc)) from None
                 wait = hint if hint is not None else delay
                 log.warning("%s failed (%s); retrying in %.0f s", what, _describe(exc), wait)
                 await self.sleep(wait)
                 delay = min(delay * 2, BACKOFF_MAX_S)
+            else:
+                self._conflict_since = None
+                return result
+
+    def _conflict_is_young(self) -> bool:
+        now = self.clock()
+        if self._conflict_since is None:
+            self._conflict_since = now
+        return now - self._conflict_since < CONFLICT_GRACE
 
     async def _process(self, update: object) -> None:
         update_id = update.get("update_id") if isinstance(update, dict) else None

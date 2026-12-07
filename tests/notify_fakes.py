@@ -88,6 +88,8 @@ class FakeTelegram:
 
     def _get_updates(self, request: httpx.Request, params: dict[str, Any]) -> httpx.Response:
         action = self.poll_script.pop(0) if self.poll_script else "updates"
+        if action == "not_a_list":
+            return httpx.Response(200, json={"ok": True, "result": {"update_id": 1}})
         if action != "updates":
             return self._error(action, request)
         offset = params.get("offset")

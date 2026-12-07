@@ -21,6 +21,7 @@ the review) are not escapes.
 | 2026-11-16 | 6 step pipeline | Sonnet 5.5 | 17 | 3 | 3 | 11 | 0 | 0 known |
 | 2026-11-17 | 7 LLM client + extract | Sonnet 5.5 | 9 | 5 | 2 | 2 | 0 | 0 known |
 | 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
+| 2026-12-07 | 9b bot process | Sonnet 5.5 | 7 | 0 | 5 | 2 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -581,3 +582,40 @@ Lesson: a test of a timeout needs its own outer bound.
   third, `from exc` on a fatal error while replying, newest-first order of listed ids (one id per list in
   the test), and setup mode's extra "ignored" line (behaviourally equivalent; pinned anyway). Tests added;
   38 of 38 killed.
+
+## 2026-12-07 — PR 9b review (Sonnet, 31 mutants of its own)
+
+Verdict: no defect in behaviour — no way for a non-owner to get an answer, no forged log line, no token in a
+log or an error; offset, classification and SIGTERM as the spec says. The weak part was again the tests: 17
+of the reviewer's 31 mutants survived, on code that was right but unpinned. My own 38 mutants had aimed
+elsewhere; a second author's mutants find the blind spots of the first.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | SIGTERM/SIGINT handling and exit codes of `bot run` untested (only checked by hand in a container) | Test gap | The process is started for real: SIGTERM and SIGINT → exit 0 within seconds; a local server answering 401 → exit 3; no token in its output |
+| 2 | `classify` only partly pinned: 500 as "deterministic" would drop a `/status` after 3 tries; `retry_after: 0` would spin; several transient classes removable | Test gap | One table test over every failure class, including the 429 floor and cap |
+| 3 | Escaping tested only on the setup-mode line; the ignored-message, ignored-callback and unknown-callback lines could lose it | Test gap (security) | Hostile names and callback data in all three, no raw newline or bidi character in any line |
+| 4 | The token test could not catch httpx at INFO: importing langfuse sets httpx to WARNING as a side effect, so removing the client's own setting passed | Test gap (security) | Verified (level 0 after importing the client alone, 30 after langfuse); a test in a fresh process imports only the client, asserts langfuse is absent and the level is WARNING |
+| 5 | A redeploy can meet 409 from the replaced bot's last long poll; the bot exits 3 and, with no restart policy, stays down | **Real risk** | A 409 is retried for 2 minutes (> the 50 s poll), then stops the bot; tested both ways |
+| 6 | `forward_from`, `/STATUS`, the setup-mode warning at start, a non-list `getUpdates` result unpinned | Test gap | A case each |
+| 7 | No reply when a command is skipped; setup-mode log not rate-limited; in-update transient retries forever | NIT | Accepted (the last is the spec) |
+
+**Reviewer's own slip:** its first mutation run passed a test path that did not exist; pytest exited with
+an error, and every mutant looked killed. It noticed, discarded the run and redid it with a runner that told
+exit 1 (killed) from 0 (survived) and from other codes. Same class as the `| tail` rule: an exit code that
+says nothing about the check. My own runner had the same flaw (any non-zero code counted as killed; only
+the baseline from the CLAUDE.md rule stood between it and a false "all killed"); it now reports exit 1 as
+killed, 0 as survived, anything else as an error.
+
+**After the fixes:** 59 mutants on a copy — my 38, the reviewer's 18 survivors (one dropped as equivalent:
+`TimeoutError` is an `OSError` since Python 3.11, so the code now names `OSError` alone) and 3 on the 409
+grace. Three survived the first rerun, each pointing at something real:
+- "endless deterministic retries" hung the test instead of failing it: a retry with no pause never yields,
+  so no timeout can end it. The test bot now raises a `BaseException` past 50 handler calls (same lesson
+  as 9a's hung timeout test: a test needs its own bound);
+- "SIGINT handler removed" passed because `bot run` swallowed *any* cancellation, including the one
+  `asyncio.run` makes on SIGINT. It now re-raises a cancellation that did not come from its own handlers
+  (tested), so the mutant fails;
+- "409 run not reset after a success" passed by coincidence: both versions stopped on the same backoff
+  step. The test now has quiet polling between the two runs of conflicts.
+After that: 59 of 59 killed.

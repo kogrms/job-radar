@@ -92,7 +92,9 @@ async def _run_bot() -> int:
     )
     task = asyncio.create_task(bot.run())
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):  # as PID 1 in a container, SIGTERM has no default action
+    # As PID 1 in a container, SIGTERM has no default action. Both signals cancel only the bot's task, so a
+    # stop by signal ends here with exit 0.
+    for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, task.cancel)
     try:
         await task
@@ -100,8 +102,9 @@ async def _run_bot() -> int:
         logging.getLogger("job_radar.bot").error("bot stopped: %s", exc)
         return 3
     except asyncio.CancelledError:
-        if not task.cancelled():
-            raise
+        current = asyncio.current_task()
+        if not task.cancelled() or (current is not None and current.cancelling()):
+            raise  # cancelled from outside, not by the handlers above
         logging.getLogger("job_radar.bot").info("bot stopped by a signal")
     finally:
         await client.close()

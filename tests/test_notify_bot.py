@@ -5,16 +5,25 @@ restart or a lost offset would do.
 """
 
 import asyncio
+import json
 import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from job_radar.config import Settings
@@ -22,12 +31,21 @@ from job_radar.db import make_sessionmaker
 from job_radar.notify import bot as bot_module
 from job_radar.notify.bot import Bot, BotStopped, classify, escape
 from job_radar.notify.ops import OutboxStatus, status_lines
+from job_radar.notify.telegram import (
+    TelegramAPIError,
+    TelegramBadResponse,
+    TelegramNotSent,
+    TelegramTransportError,
+)
 from tests.notify_fakes import TOKEN, FakeClock, FakeTelegram
 from tests.test_notify_sender import check, seed_n
 
 OWNER = 4242
 STRANGER = 777
 NOW = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+# A name built to forge a log line and reverse the rest of it; built with chr() so the source stays plain.
+EVIL = "Eve" + chr(10) + "INFO forged" + chr(0x202E)
+EVIL_LOGGED = "Eve\\u000aINFO forged\\u202e"
 
 
 def message(
@@ -38,13 +56,14 @@ def message(
     chat_id: int | None = None,
     chat_type: str = "private",
     first_name: str = "Owner",
+    username: str = "someone",
     **extra: Any,
 ) -> dict[str, Any]:
     return {
         "update_id": update_id,
         "message": {
             "message_id": update_id,
-            "from": {"id": user, "is_bot": False, "first_name": first_name, "username": "someone"},
+            "from": {"id": user, "is_bot": False, "first_name": first_name, "username": username},
             "chat": {"id": user if chat_id is None else chat_id, "type": chat_type},
             "date": 0,
             "text": text,
@@ -53,17 +72,26 @@ def message(
     }
 
 
-def tap(update_id: int, *, user: int = OWNER, chat_type: str = "private", data: str = "x") -> dict[str, Any]:
+def tap(
+    update_id: int, *, user: int = OWNER, chat_type: str = "private", data: str = "x", username: str = "u"
+) -> dict[str, Any]:
     chat_id = user if chat_type == "private" else -100
     return {
         "update_id": update_id,
         "callback_query": {
             "id": str(update_id),
-            "from": {"id": user, "is_bot": False, "first_name": "U"},
+            "from": {"id": user, "is_bot": False, "first_name": "U", "username": username},
             "message": {"message_id": 1, "chat": {"id": chat_id, "type": chat_type}, "date": 0},
             "data": data,
         },
     }
+
+
+MAX_HANDLE_CALLS = 50
+
+
+class RunawayRetries(BaseException):
+    """Not an Exception, so the bot's handlers cannot swallow it."""
 
 
 def make_bot(
@@ -73,7 +101,7 @@ def make_bot(
     *,
     owner_id: int | None = OWNER,
 ) -> Bot:
-    return Bot(
+    bot = Bot(
         tg.client(),
         sessionmaker,
         owner_id=owner_id,
@@ -81,6 +109,18 @@ def make_bot(
         clock=clock,
         sleep=clock.sleep,
     )
+    handle, calls = bot.handle, [0]
+
+    async def bounded(update: dict[str, Any]) -> None:
+        # Retries without a pause never yield to the event loop, so no timeout could end them: a regression to
+        # endless retries must fail the test, not hang CI.
+        calls[0] += 1
+        if calls[0] > MAX_HANDLE_CALLS:
+            raise RunawayRetries(f"handle called {calls[0]} times")
+        await handle(update)
+
+    bot.handle = bounded  # type: ignore[method-assign]
+    return bot
 
 
 def run_bot(db_url: str, scenario: Callable[[AsyncEngine], Awaitable[None]]) -> None:
@@ -129,10 +169,16 @@ def test_status_answers_the_owner_with_the_outbox(db_url: str) -> None:
 
 def test_start_and_other_text_get_short_answers(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
-        updates = [message(1, "/start"), message(2, "/start@job_radar_bot payload"), message(3, "hello")]
+        updates = [
+            message(1, "/start"),
+            message(2, "/start@job_radar_bot payload"),
+            message(3, "hello"),
+            message(4, "/START"),
+        ]
         tg = FakeTelegram(updates=updates)
         await make_bot(tg, make_sessionmaker(db), FakeClock(NOW)).poll_once()
-        assert replies(tg) == [bot_module.START_TEXT, bot_module.START_TEXT, bot_module.HELP_TEXT]
+        start, help_ = bot_module.START_TEXT, bot_module.HELP_TEXT
+        assert replies(tg) == [start, start, help_, start]
 
     run_bot(db_url, scenario)
 
@@ -145,13 +191,13 @@ def test_strangers_groups_forwards_and_the_owner_in_a_group_change_nothing(
 ) -> None:
     async def scenario(db: AsyncEngine) -> None:
         updates = [
-            message(1, "/status", user=STRANGER),
+            message(1, "/status", user=STRANGER, first_name=EVIL),
             message(2, "/status", chat_id=-100, chat_type="group"),
             message(3, "/status", chat_id=-200, chat_type="supergroup"),
             message(4, "/status", forward_origin={"type": "user", "date": 0}),
             message(5, "/status", forward_date=0),
             tap(6, chat_type="group"),
-            tap(7, user=STRANGER),
+            tap(7, user=STRANGER, username=EVIL),
             {"update_id": 8, "channel_post": {"chat": {"id": -300, "type": "channel"}, "text": "/status"}},
             # Each part of the owner check on its own (impossible combinations on real Telegram, kept as a
             # second line of defence): another private chat, the owner's id as a non-private chat, a stranger
@@ -159,16 +205,20 @@ def test_strangers_groups_forwards_and_the_owner_in_a_group_change_nothing(
             message(9, "/status", chat_id=STRANGER),
             message(10, "/status", chat_id=OWNER, chat_type="group"),
             message(11, "/status", user=STRANGER, chat_id=OWNER),
+            message(12, "/status", forward_from={"id": STRANGER}),
         ]
         tg = FakeTelegram(updates=updates)
         bot = make_bot(tg, make_sessionmaker(db), FakeClock(NOW))
         with caplog.at_level(logging.INFO, logger=bot_module.__name__):
-            assert await bot.poll_once() == 11
+            assert await bot.poll_once() == 12
         assert replies(tg) == []
         assert tg.methods() == ["getUpdates"]
-        assert bot.offset == 12
-        assert sum("ignored" in r.getMessage() for r in caplog.records) == 11
+        assert bot.offset == 13
+        lines = [r.getMessage() for r in caplog.records]
+        assert sum("ignored" in line for line in lines) == 12
         assert str(STRANGER) in caplog.text
+        assert sum(EVIL_LOGGED in line for line in lines) == 2  # the message and the callback line
+        assert not any(chr(10) in line or chr(0x202E) in line for line in lines)
 
     run_bot(db_url, scenario)
 
@@ -177,9 +227,7 @@ def test_setup_mode_answers_nobody_and_logs_who_sent_start(
     db_url: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     async def scenario(db: AsyncEngine) -> None:
-        # A first name built to forge a log line and reverse the rest of it.
-        name = "Eve\nINFO forged line\u202e"
-        updates = [message(1, "/start", user=STRANGER, first_name=name), message(2, "/status", user=STRANGER)]
+        updates = [message(1, "/start", user=STRANGER, first_name=EVIL), message(2, "/status", user=STRANGER)]
         tg = FakeTelegram(updates=updates)
         bot = make_bot(tg, make_sessionmaker(db), FakeClock(NOW), owner_id=None)
         with caplog.at_level(logging.INFO, logger=bot_module.__name__):
@@ -188,8 +236,9 @@ def test_setup_mode_answers_nobody_and_logs_who_sent_start(
         assert replies(tg) == []
         [line] = [r.getMessage() for r in caplog.records if "/start from" in r.getMessage()]
         assert f"user id {STRANGER}" in line and "username someone" in line
-        assert "Eve\\u000aINFO forged line\\u202e" in line
-        assert "\n" not in line and "\u202e" not in line
+        assert EVIL_LOGGED in line
+        assert chr(10) not in line and chr(0x202E) not in line
+        assert any("setup mode: TELEGRAM_OWNER_ID is unset" in r.getMessage() for r in caplog.records)
         assert not any("ignored" in r.getMessage() for r in caplog.records)  # quiet but for /start
         assert bot.offset == 3
 
@@ -284,7 +333,7 @@ def test_a_malformed_update_is_skipped_after_three_tries(
             {"update_id": 1, "message": {"message_id": 1, "text": "/status"}},  # no chat
             {"update_id": 2, "message": "not an object"},
             {"update_id": 3, "callback_query": {"id": "q", "data": "x"}},  # no sender
-            tap(4, data="vote:yes"),  # the owner's tap: no buttons exist before PR 10
+            tap(4, data="vote:yes" + EVIL),  # the owner's tap: no buttons exist before PR 10
             message(5, "/start"),
         ]
         tg = FakeTelegram(updates=updates)
@@ -293,7 +342,8 @@ def test_a_malformed_update_is_skipped_after_three_tries(
             await bot.poll_once()
         skipped = [r.getMessage() for r in caplog.records if "skipped after 3 failures" in r.getMessage()]
         assert [s.split()[1] for s in skipped] == ["1", "2", "3", "4"]
-        assert "UnknownCallback" in skipped[3] and "vote:yes" in skipped[3]
+        assert "UnknownCallback" in skipped[3] and "vote:yes" + EVIL_LOGGED in skipped[3]
+        assert not any(chr(10) in line or chr(0x202E) in line for line in skipped)
         assert replies(tg) == [bot_module.START_TEXT]
         assert bot.offset == 6
 
@@ -397,12 +447,11 @@ def test_long_polling_parameters_and_webhook_removal(db_url: str) -> None:
 @pytest.mark.parametrize(
     ("answer", "says"),
     [
-        (("status", 409, "Conflict: terminated by other getUpdates request", None), "another process"),
         (("status", 401, "Unauthorized", None), "TELEGRAM_BOT_TOKEN"),
         (("status", 404, "Not Found", None), "TELEGRAM_API_BASE"),
     ],
 )
-def test_conflict_or_a_wrong_token_stops_the_bot(db_url: str, where: str, answer: Any, says: str) -> None:
+def test_a_wrong_token_or_api_base_stops_the_bot(db_url: str, where: str, answer: Any, says: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         tg = FakeTelegram()
         (tg.poll_script if where == "getUpdates" else tg.webhook_script).append(answer)
@@ -443,12 +492,7 @@ def test_polling_failures_are_retried_with_backoff(db_url: str) -> None:
     run_bot(db_url, scenario)
 
 
-def test_no_token_in_any_log_line_or_error(
-    db_url: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in ("httpx", "httpcore"):  # alembic's fileConfig disables them in the test session
-        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
-
+def test_no_token_in_any_log_line_or_error(db_url: str, caplog: pytest.LogCaptureFixture) -> None:
     async def scenario(db: AsyncEngine) -> None:
         tg = FakeTelegram(updates=[message(1, "/status"), message(2, "/start", user=STRANGER)])
         tg.webhook_script = ["raise"]
@@ -457,7 +501,7 @@ def test_no_token_in_any_log_line_or_error(
         bot = make_bot(tg, make_sessionmaker(db), FakeClock(NOW))
         await bot.start()
         await bot.poll_once()
-        tg.poll_script = [("status", 409, "Conflict", None)]
+        tg.poll_script = [("status", 409, "Conflict", None)] * 20
         with pytest.raises(BotStopped) as stopped:
             await bot.poll_once()
         assert TOKEN not in str(stopped.value) and stopped.value.__cause__ is None
@@ -466,6 +510,186 @@ def test_no_token_in_any_log_line_or_error(
         run_bot(db_url, scenario)
     assert caplog.records
     assert TOKEN not in caplog.text and TOKEN.split(":")[1] not in caplog.text
+
+
+def test_a_conflict_is_waited_out_for_two_minutes_then_stops_the_bot(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        conflict = ("status", 409, "Conflict: terminated by other getUpdates request", None)
+        tg, clock = FakeTelegram(updates=[message(1, "/start")]), FakeClock(NOW)
+        tg.poll_script = [conflict] * 3  # the replaced bot's last long poll ends; this one takes over
+        bot = make_bot(tg, make_sessionmaker(db), clock)
+        await bot.poll_once()
+        assert len(replies(tg)) == 1 and clock.now - NOW == timedelta(seconds=1 + 2 + 4)
+        clock.advance(100)  # quiet polling in between
+        # A later run of conflicts gets its own 2 minutes; one that outlasts them stops the bot.
+        tg.poll_script = [conflict] * 50
+        started = clock.now
+        with pytest.raises(BotStopped, match="another process"):
+            await bot.poll_once()
+        assert clock.now - started == timedelta(seconds=1 + 2 + 4 + 8 + 16 + 32 + 60)
+
+    run_bot(db_url, scenario)
+
+
+def test_a_get_updates_answer_that_is_not_a_list_is_retried(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(updates=[message(1, "/start")], poll_script=["not_a_list"]), FakeClock(NOW)
+        await make_bot(tg, make_sessionmaker(db), clock).poll_once()
+        assert len(replies(tg)) == 1 and clock.now - NOW == timedelta(seconds=1)
+
+    run_bot(db_url, scenario)
+
+
+def _db_error(cls: type[DBAPIError], **kwargs: Any) -> DBAPIError:
+    return cls("SELECT 1", {}, Exception("x"), **kwargs)
+
+
+def _api(status: int, description: str = "x", retry_after: int | None = None) -> TelegramAPIError:
+    return TelegramAPIError("sendMessage", status, description, retry_after=retry_after)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (_api(409), ("fatal", None)),
+        (_api(401), ("fatal", None)),
+        (_api(404), ("fatal", None)),
+        (_api(429), ("transient", 1.0)),
+        (_api(429, retry_after=0), ("transient", 1.0)),
+        (_api(429, retry_after=30), ("transient", 30.0)),
+        (_api(429, retry_after=5000), ("transient", 60.0)),
+        (_api(500), ("transient", None)),
+        (_api(502), ("transient", None)),
+        (_api(503), ("transient", None)),
+        (_api(504), ("transient", None)),
+        (_api(400, "Bad Request: message is not modified"), ("handled", None)),
+        (_api(400, "Bad Request: query is too old and response timeout expired"), ("handled", None)),
+        (_api(400, "Bad Request: chat not found"), ("deterministic", None)),
+        (_api(403, "Forbidden: bot was blocked by the user"), ("deterministic", None)),
+        (TelegramNotSent("sendMessage", "ConnectError"), ("transient", None)),
+        (TelegramTransportError("sendMessage", "ReadTimeout"), ("transient", None)),
+        (TelegramBadResponse("sendMessage", "HTTP 200 without a result"), ("transient", None)),
+        (_db_error(OperationalError), ("transient", None)),
+        (_db_error(InterfaceError), ("transient", None)),
+        (DisconnectionError("gone"), ("transient", None)),
+        (_db_error(DBAPIError, connection_invalidated=True), ("transient", None)),
+        (_db_error(ProgrammingError), ("deterministic", None)),
+        (_db_error(DBAPIError), ("deterministic", None)),
+        (ConnectionRefusedError(), ("transient", None)),
+        (OSError("network unreachable"), ("transient", None)),
+        (TimeoutError(), ("transient", None)),
+        (bot_module.MalformedUpdate("no chat"), ("deterministic", None)),
+        (bot_module.UnknownCallback("x"), ("deterministic", None)),
+        (KeyError("bug"), ("deterministic", None)),
+        (ValueError("bug"), ("deterministic", None)),
+    ],
+    ids=lambda v: type(v).__name__ if isinstance(v, BaseException) else None,
+)
+def test_failure_classes(exc: BaseException, expected: tuple[str, float | None]) -> None:
+    assert classify(exc) == expected
+
+
+# -- the process ---------------------------------------------------------------------------------------------
+
+PROCESS_TOKEN = "0:dummy-process-token-must-not-be-logged"
+
+
+def _closed_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _start_bot(db_url: str, api_base: str, workdir: Path) -> tuple[subprocess.Popen[bytes], Path]:
+    """`job-radar bot run` as its own process, from a directory with no .env, with a minimal environment."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(workdir),
+        "DATABASE_URL": db_url,
+        "TELEGRAM_BOT_TOKEN": PROCESS_TOKEN,
+        "TELEGRAM_API_BASE": api_base,
+    }
+    log_path = workdir / "bot.log"
+    with log_path.open("wb") as out:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "job_radar.cli", "bot", "run"],
+            cwd=workdir,
+            env=env,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+        )
+    return proc, log_path
+
+
+def _wait_for(path: Path, marker: str, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if marker in path.read_text(errors="replace"):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"{marker!r} not logged within {seconds} s:\n{path.read_text(errors='replace')}")
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_bot_run_stops_cleanly_on_a_signal(db_url: str, tmp_path: Path, sig: signal.Signals) -> None:
+    proc, log_path = _start_bot(db_url, f"http://127.0.0.1:{_closed_port()}", tmp_path)
+    try:
+        _wait_for(log_path, "deleteWebhook failed", 60)  # alive and retrying
+        proc.send_signal(sig)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    output = log_path.read_text()
+    assert "bot stopped by a signal" in output
+    assert PROCESS_TOKEN not in output and PROCESS_TOKEN.split(":")[1] not in output
+
+
+class _Refuses(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        body = json.dumps({"ok": False, "error_code": 401, "description": "Unauthorized"}).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: Any) -> None:  # the request line holds the token
+        pass
+
+
+def test_bot_run_exits_3_when_telegram_rejects_the_token(db_url: str, tmp_path: Path) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Refuses)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        proc, log_path = _start_bot(db_url, f"http://127.0.0.1:{server.server_address[1]}", tmp_path)
+        try:
+            assert proc.wait(timeout=60) == 3
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    finally:
+        server.shutdown()
+    output = log_path.read_text()
+    assert "bot stopped" in output and "TELEGRAM_BOT_TOKEN" in output
+    assert PROCESS_TOKEN.split(":")[1] not in output
+
+
+def test_the_client_itself_holds_httpx_logging_at_warning(tmp_path: Path) -> None:
+    """Not langfuse's import, which happens to do the same: without the client's own setting, httpx would log
+    every request URL, token included, at INFO."""
+    code = (
+        "import logging, sys; import job_radar.notify.telegram; "
+        "assert 'langfuse' not in sys.modules; "
+        "print(logging.getLogger('httpx').level, logging.getLogger('httpcore').level)"
+    )
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)}
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, check=True
+    )
+    assert out.stdout.split() == [str(logging.WARNING)] * 2
 
 
 # -- the status text -----------------------------------------------------------------------------------------
@@ -516,6 +740,27 @@ def test_compose_bot_service_gets_only_what_it_needs() -> None:
     ]
     assert with_openai == ["worker"] and sorted(with_token) == ["bot", "worker"]
     assert "USER app" in Path("Dockerfile").read_text()  # the shared image runs as non-root
+
+
+def test_bot_run_passes_on_a_cancellation_from_outside(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only its own signal handlers end `bot run` quietly; a caller's cancellation must reach the caller."""
+    from job_radar import cli
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token=PROCESS_TOKEN,
+        telegram_api_base=f"http://127.0.0.1:{_closed_port()}",
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    async def run() -> None:
+        task = asyncio.create_task(cli._run_bot())
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
 
 
 def test_bot_run_without_a_token_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:

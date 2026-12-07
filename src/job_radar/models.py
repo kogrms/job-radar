@@ -291,7 +291,7 @@ class NotificationSend(Base):
     text: Mapped[str | None] = mapped_column(Text)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     error: Mapped[str | None] = mapped_column(Text)  # what Telegram or the transport said; never a URL
-    # Edits (PR 10): every decision event bumps `edit_version` on each delivered send of its notification;
+    # Edits (PR 10): every decision event bumps `edit_version` on each send of its notification;
     # `edited_version` is the version of the last edit that landed (set to what that edit rendered, never to
     # the current value, so a stale edit landing late leaves the send behind and the sender redoes it).
     edit_version: Mapped[int] = mapped_column(default=0, server_default="0")

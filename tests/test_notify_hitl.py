@@ -130,6 +130,7 @@ def test_callback_data_round_trips_and_fits_telegrams_limit() -> None:
         "reason:stack",
         "apply:-1",
         "apply:" + "1" * 14,
+        "apply:1y2p0ij32e8e8",  # 2**63: beyond bigint
         "x" * 65,
     ],
 )
@@ -324,6 +325,52 @@ def test_a_reason_after_a_later_skip_only_counts_after_that_skip(db_url: str) ->
     check(db_url, scenario)
 
 
+def test_the_label_follows_event_order_not_update_ids(db_url: str) -> None:
+    """Telegram restarts update ids at random after a quiet week: a later tap can carry a lower one."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [s] = await deliver(db, tg, clock)
+        bot = make_bot(tg, db, clock)
+        await tap(bot, tg, press(900, callback_data("apply", s.id), s.message_id))
+        bot.offset = None  # ids restarted lower
+        await tap(bot, tg, press(5, callback_data("skip", s.id), s.message_id))
+        label = await label_row(db)
+        assert (label.first_decision, label.decision) == ("apply", "skip")
+
+    check(db_url, scenario)
+
+
+def test_the_latest_reason_counts_and_every_decision_is_counted(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [s] = await deliver(db, tg, clock)
+        bot = make_bot(tg, db, clock)
+        taps = [
+            callback_data("apply", s.id),
+            callback_data("skip", s.id),
+            callback_data("reason", s.id, "stack"),
+            callback_data("reason", s.id, "company"),
+            callback_data("apply", s.id),
+            callback_data("skip", s.id),
+            callback_data("reason", s.id, "location"),
+            callback_data("reason", s.id, "seniority"),
+            callback_data("why", s.id),
+        ]
+        for i, data in enumerate(taps, 1):
+            await tap(bot, tg, press(i, data, s.message_id))
+        label = await label_row(db)
+        assert (label.decision, label.reason, label.first_decision, label.decisions) == (
+            "skip",
+            "seniority",
+            "apply",
+            4,
+        )
+        assert decision_lines(tg, s.message_id) == ["Decision: skip (seniority)"]
+
+    check(db_url, scenario)
+
+
 # -- unknown sends, resends, closed vacancies ----------------------------------------------------------------
 
 
@@ -413,7 +460,20 @@ def test_a_summary_has_no_buttons_and_a_forged_tap_on_it_stores_nothing(db_url: 
         [s] = await sends(db)
         assert tg.messages[s.message_id]["reply_markup"] is None
         await tap(make_bot(tg, db, clock), tg, press(1, callback_data("apply", s.id), s.message_id))
-        assert await events(db) == [] and tg.answers == []
+        assert await events(db) == []
+        # Answered without text (the spinner stops), once per try, and nothing else was done.
+        assert tg.answers and all("text" not in a for a in tg.answers)
+
+    check(db_url, scenario)
+
+
+def test_a_tap_with_foreign_data_is_answered_and_stores_nothing(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [s] = await deliver(db, tg, clock)
+        await tap(make_bot(tg, db, clock), tg, press(1, "vote:yes", s.message_id))
+        assert await events(db) == []
+        assert tg.answers and all(a["callback_query_id"] == "q1" and "text" not in a for a in tg.answers)
 
     check(db_url, scenario)
 
@@ -430,6 +490,67 @@ def test_a_tap_naming_another_message_stores_nothing(db_url: str) -> None:
             press(2, callback_data("apply", 999), b.message_id),
         )
         assert await events(db) == []
+
+    check(db_url, scenario)
+
+
+def test_a_resend_after_a_decision_shows_the_decision(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [first] = await deliver(db, tg, clock)
+        await tap(make_bot(tg, db, clock), tg, press(1, callback_data("apply", first.id), first.message_id))
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE notifications SET status = 'queued'"))  # resend --force
+        clock.advance(2)
+        await sender(db, tg, clock).run_pass()
+        _, second = await sends(db)
+        lines, buttons = shown(tg, second.message_id)
+        assert lines[-1] == "Decision: apply" and buttons == [[CHOSEN + "Apply", "Skip", "Why"]]
+        assert "Decision:" not in (await send_row(db, second.id)).text  # stored bare: edits rebuild from it
+
+    check(db_url, scenario)
+
+
+def test_a_decision_made_while_another_copy_is_in_flight_reaches_it(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [first] = await deliver(db, tg, clock)
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE notifications SET status = 'queued'"))
+        clock.advance(2)
+        snd = sender(db, tg, clock)
+        claimed, _ = await snd.claim()  # copy 2 rendered without a decision, not sent yet
+        bot = make_bot(tg, db, clock)
+        await tap(bot, tg, press(1, callback_data("skip", first.id), first.message_id))
+        await snd.record(claimed, await snd.send(claimed))
+        _, second = await sends(db)
+        assert decision_lines(tg, second.message_id) == []
+        assert (second.edit_version, second.edited_version) == (1, 0)
+        clock.advance(2)
+        await sender(db, tg, clock).run_pass()
+        assert decision_lines(tg, second.message_id) == ["Decision: skip (pick a reason)"]
+
+    check(db_url, scenario)
+
+
+def test_a_tap_on_an_old_copy_never_marks_sent_while_the_resend_is_unknown(db_url: str) -> None:
+    """Send 1 unknown, the owner resends, send 2 unknown too: a tap on message 1 proves send 1 arrived, not
+    send 2, so the notification stays `unknown` (its current send is send 2)."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        tg = FakeTelegram(script=["read_timeout_after_delivery", "read_timeout_after_delivery"])
+        clock = FakeClock(DAY)
+        [first] = await deliver(db, tg, clock)
+        [message_1] = tg.messages
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE notifications SET status = 'queued'"))
+            await conn.execute(text("UPDATE sender_state SET paused_until = NULL"))
+        clock.advance(2)
+        await sender(db, tg, clock).run_pass()
+        assert await statuses(db) == ["unknown"]
+        await tap(make_bot(tg, db, clock), tg, press(1, callback_data("apply", first.id), message_1))
+        assert (await send_row(db, first.id)).status == "delivered"
+        assert await statuses(db) == ["unknown"]
 
     check(db_url, scenario)
 
@@ -616,6 +737,26 @@ def test_a_repair_that_fails_transiently_pauses_the_sender(db_url: str, answer: 
     check(db_url, scenario)
 
 
+def test_the_sender_repairs_oldest_first_and_says_closed(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        a, b = await deliver(db, tg, clock, 2)
+        tg.edit_script = [("status", 502, "Bad Gateway", None)] * 2
+        bot = make_bot(tg, db, clock)
+        await tap(bot, tg, press(1, callback_data("apply", b.id), b.message_id))  # the newer one first
+        await tap(bot, tg, press(2, callback_data("apply", a.id), a.message_id))
+        async with db.begin() as conn:
+            await conn.execute(text("UPDATE vacancies SET closed_at = :at"), {"at": DAY})
+        clock.advance(2)
+        await sender(db, tg, clock).run_pass()
+        edited = [p["message_id"] for m, p, _ in tg.requests if m == "editMessageText"][2:]
+        assert edited == [a.message_id, b.message_id]
+        for s in (a, b):
+            assert decision_lines(tg, s.message_id) == ["Decision: apply; the vacancy is closed"]
+
+    check(db_url, scenario)
+
+
 def test_every_edited_text_fits_telegrams_limit() -> None:
     longest_ref = "\nref " + "z" * 13
     stored = "x" * TEXT_CHARS + longest_ref
@@ -624,6 +765,20 @@ def test_every_edited_text_fits_telegrams_limit() -> None:
         for reason in (None, *hitl.REASONS):
             label = Label(decision, reason if decision == "skip" else None, "apply")
             assert len(edit_text(stored, label, closed=True)) <= MESSAGE_CHARS
+
+
+def test_why_is_answered_first_and_a_failed_reply_is_sent_on_the_retry(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [s] = await deliver(db, tg, clock)
+        tg.script = [("status", 502, "Bad Gateway", None)]  # the why reply fails once
+        await tap(make_bot(tg, db, clock), tg, press(1, callback_data("why", s.id), s.message_id))
+        after = [m for m, _, _ in tg.requests if m in ("answerCallbackQuery", "sendMessage")][-4:]
+        assert after == ["answerCallbackQuery", "sendMessage", "answerCallbackQuery", "sendMessage"]
+        assert len(tg.arrived) == 2  # the vacancy and one why reply
+        assert [e.action for e in await events(db)] == ["why"]
+
+    check(db_url, scenario)
 
 
 # -- why -----------------------------------------------------------------------------------------------------
@@ -670,30 +825,42 @@ def test_why_before_a_decision_is_identical_for_a_sampled_no_and_a_yes(db_url: s
     check(db_url, scenario)
 
 
+HOSTILE = "see https://evil.example/x @admin /start" + chr(0x202E)
+
+
 def test_why_after_a_decision_shows_verdicts_quotes_and_the_sample_mark_defanged(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         tg, clock = FakeTelegram(), FakeClock(DAY)
         await seed(db, [posting("1", "Belgrade")], kind="sample")
         hostile = {
-            **SNAPSHOT,
-            "llm": {**SNAPSHOT["llm"], "reason": "see https://evil.example/x @admin" + chr(0x202E)},
+            "llm": {
+                "model": HOSTILE,
+                "label": "no",
+                "reason": HOSTILE,
+                "evidence": "Berlin office " + HOSTILE,
+            },
+            "rules": {"version": HOSTILE, "label": "unclear", "rule": HOSTILE, "evidence": HOSTILE},
+            "vetoed_by_rules": False,
         }
         async with db.begin() as conn:
             await conn.execute(
                 text("UPDATE notifications SET snapshot = CAST(:s AS jsonb)"), {"s": json.dumps(hostile)}
             )
+            await conn.execute(text("UPDATE vacancies SET location_raw = :h"), {"h": "Belgrade " + HOSTILE})
         await sender(db, tg, clock).run_pass()
         [s] = await sends(db)
         bot = make_bot(tg, db, clock)
-        await tap(bot, tg, press(1, callback_data("skip", s.id), s.message_id))
-        answer = await why_answer(db, tg, bot, s, 2)
+        before = await why_answer(db, tg, bot, s, 1)  # the location field is shown before a decision too
+        await tap(bot, tg, press(2, callback_data("skip", s.id), s.message_id))
+        answer = await why_answer(db, tg, bot, s, 3)
         assert "Your decision: skip" in answer
         assert (
             "Policy decision when sent: no; shown by: unfiltered sample of rejected vacancies (p = 0.30)"
             in answer
         )
-        assert "LLM (gpt-6-luna): no:" in answer and "Berlin office" in answer
-        assert "Rules (rules-v2): unclear: no-country" in answer and "Rules veto: no" in answer
-        assert "https://evil" not in answer and "@admin" not in answer and chr(0x202E) not in answer
+        assert "Berlin office" in answer and "Rules veto: no" in answer
+        for shown_text in (before, answer):
+            for raw in ("https://evil", "@admin", "/start", "evil.example", chr(0x202E)):
+                assert raw not in shown_text
 
     check(db_url, scenario)

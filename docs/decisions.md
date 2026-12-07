@@ -649,3 +649,17 @@ back) as "too recent" on every claim, so nothing was sent until real time caught
 modified" / "not found" as Telegram does, the real sender and bot), then 37 mutants on a copy, including two
 on the view itself (recreated in the test database for the run): all killed. Every edited text stays under
 4096 characters (tested at the field limits). The real-bot check waits for the owner's token.
+
+**After the review (same day; agent-log, PR 10a review).**
+- **A resend shows the decision already made.** The claim renders the current label onto the message (the
+  stored text stays bare, so edits rebuild from it), and every decision bumps `edit_version` on *every* copy
+  of the notification, not only delivered ones: a copy in flight or `unknown` during a tap is repaired once it
+  is delivered. Before, a resent copy came with blank buttons and nothing ever fixed it.
+- **The bot answers why first**, then replies; a second answer to one query (a retried update) is Telegram's
+  harmless 400 and no longer ends the update before the reply went out. Taps it will not act on get an empty
+  answer, so the button's spinner stops.
+- Callback data naming an id above bigint is refused.
+- Tests for the view's ordering and reasons, the defanging of every field why shows, the `current_send_id`
+  guard of a tap, and the repair's order and "closed" line.
+- 54 mutants (the first 37, the reviewer's non-equivalent survivors, the fixes; four on the view): one
+  survived (an unanswered tap with foreign data), a test was added, 54 of 54 killed.

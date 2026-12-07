@@ -259,7 +259,7 @@ class Sender:
                 await session.execute(
                     text(
                         "SELECT n.id, n.kind, v.title, v.company, v.location_raw, v.url,"
-                        " v.first_seen_at, b.source FROM notifications n"
+                        " v.first_seen_at, v.closed_at, b.source FROM notifications n"
                         " LEFT JOIN vacancies v ON v.id = n.vacancy_id"
                         " LEFT JOIN boards b ON b.id = v.board_id"
                         " WHERE n.status = 'queued'"
@@ -286,8 +286,13 @@ class Sender:
                 text("UPDATE notifications SET status = 'sending', current_send_id = :s WHERE id = :n"),
                 {"s": send_id, "n": row.id},
             )
-            markup = None if row.kind == "summary" else keyboard(send_id, None)
-            return Claimed(row.id, send_id, body, markup), cancelled
+            if row.kind == "summary":
+                return Claimed(row.id, send_id, body, None), cancelled
+            # A resend of a notification the owner already decided shows that decision (review, PR 10a): the
+            # stored text stays the bare one, so later edits rebuild from it.
+            label = await current_label(session, row.id)
+            shown = edit_text(body, label, row.closed_at is not None)
+            return Claimed(row.id, send_id, shown, keyboard(send_id, label)), cancelled
 
     async def _claim_edit(self, session: AsyncSession, now: datetime) -> ClaimedEdit | None:
         row = (

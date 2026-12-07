@@ -28,7 +28,14 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, Opera
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from job_radar.llm.ledger import Ledger
-from job_radar.notify.hitl import SendInFlight, TapResult, parse_callback, record_edit, record_tap
+from job_radar.notify.hitl import (
+    NotOurMessage,
+    SendInFlight,
+    TapResult,
+    parse_callback,
+    record_edit,
+    record_tap,
+)
 from job_radar.notify.ops import outbox_status, status_lines
 from job_radar.notify.render import HIDDEN_CATEGORIES
 from job_radar.notify.telegram import (
@@ -322,28 +329,53 @@ class Bot:
             return
         tap = parse_callback(callback.get("data"))
         message_id = message.get("message_id") if isinstance(message, dict) else None
+        query_id = callback.get("id")
         if tap is None:
+            await self._answer_rejected(query_id)
             raise UnknownCallback(f"callback data {escape(callback.get('data'))}")
-        if not isinstance(message_id, int) or not isinstance(callback.get("id"), str):
+        if not isinstance(message_id, int) or not isinstance(query_id, str):
             raise MalformedUpdate("callback without a message id or a query id")
         assert self.owner_id is not None
-        async with self.sessionmaker() as session, session.begin():
-            result = await record_tap(
-                session,
-                tap=tap,
-                update_id=update_id,
-                chat_id=self.owner_id,
-                message_id=message_id,
-                now=self.clock(),
-            )
+        try:
+            async with self.sessionmaker() as session, session.begin():
+                result = await record_tap(
+                    session,
+                    tap=tap,
+                    update_id=update_id,
+                    chat_id=self.owner_id,
+                    message_id=message_id,
+                    now=self.clock(),
+                )
+        except NotOurMessage:
+            await self._answer_rejected(query_id)
+            raise
         if tap.action == "why":
+            # Answered first, so the spinner stops at once; if the reply fails, the retried update answers
+            # again (a harmless 400, ignored by _answer) and sends the reply.
+            await self._answer(query_id, None)
             await self.client.send_message(self.owner_id, result.text, reply_to=message_id)
-            answer = None
         else:
             await self._edit(result)
-            answer = "Saved; the vacancy is closed" if result.closed else "Saved"
-        # Last: a failure above retries the whole update, and every step is idempotent.
-        await self.client.answer_callback_query(callback["id"], answer)
+            # Last: a failure above retries the whole update, and every step is idempotent.
+            await self._answer(query_id, "Saved; the vacancy is closed" if result.closed else "Saved")
+
+    async def _answer(self, query_id: str, text: str | None) -> None:
+        """A second answer to one query (a retried update) gets a harmless 400; it must not end the update
+        as handled before the rest of it ran."""
+        try:
+            await self.client.answer_callback_query(query_id, text)
+        except TelegramAPIError as exc:
+            if classify(exc)[0] != "handled":
+                raise
+
+    async def _answer_rejected(self, query_id: object) -> None:
+        """Stop the button's spinner for a tap the bot will not act on; best effort."""
+        if not isinstance(query_id, str):
+            return
+        try:
+            await self.client.answer_callback_query(query_id, None)
+        except Exception as exc:
+            log.info("answer to a rejected tap failed: %s", _describe(exc))
 
     async def _edit(self, result: TapResult) -> None:
         """Edit the tapped message at any hour. A failure is left to the sender's repair (it needs nothing

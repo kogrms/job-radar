@@ -136,7 +136,13 @@ class FakeTelegram:
         if method == "editMessageText":
             return self._edit(request, params)
         if method == "answerCallbackQuery":
+            answered = {a["callback_query_id"] for a in self.answers}
             self.answers.append(params)
+            if params["callback_query_id"] in answered:  # Telegram takes one answer per query
+                description = (
+                    "Bad Request: query is too old and response timeout expired or query ID is invalid"
+                )
+                return self._error(("status", 400, description, None), request)
             return httpx.Response(200, json={"ok": True, "result": True})
         assert method == "sendMessage", method
         self.calls.append(params)

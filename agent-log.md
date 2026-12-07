@@ -22,6 +22,7 @@ the review) are not escapes.
 | 2026-11-17 | 7 LLM client + extract | Sonnet 5.5 | 9 | 5 | 2 | 2 | 0 | 0 known |
 | 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
 | 2026-12-07 | 9b bot process | Sonnet 5.5 | 7 | 0 | 5 | 2 | 0 | 0 known |
+| 2026-12-07 | 10a buttons, events, edits | Sonnet 5.5 | 7 | 1 | 4 | 2 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -631,3 +632,24 @@ After that: 59 of 59 killed.
   slipped through two reviews because it read as obviously true.
 - **Mutants:** 37 on a copy; all killed on the first run (the edit, why and copy tests were written against
   the mutant list before it ran).
+
+## 2026-12-07 — PR 10a review (Sonnet, 59 mutants of its own, 9 of them on the view)
+
+Verdict: 9a/9b's guarantees intact (at-most-once, cap, window, pause, offset, owner checks); why before a
+decision does not leak the sample; one real bug; 16 of 59 mutants survived, several equivalent.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | A resend after a decision arrived with blank buttons and no decision line, and nothing repaired it (a new send starts at version 0; bumps touched only delivered sends) | **Real bug** | The claim renders the current label (text stored bare); bumps reach every copy, so one in flight or `unknown` catches up once delivered; tests for both |
+| 2 | View semantics unpinned: order by event id vs `update_id`, the latest vs the first reason, the `decisions` count | Test gap | A later tap with a lower `update_id`; two reasons in a row twice; the count asserted |
+| 3 | Why's `location_raw` (shown before a decision) and the model/rules version strings could lose defang unnoticed | Test gap (security) | Hostile values in every shown field, before and after a decision |
+| 4 | The `current_send_id` guard of a tap untested in the case it exists for (copy 1 unknown, resend unknown, tap on copy 1) | Test gap | That scenario: the notification stays `unknown` |
+| 5 | The repair's "closed" suffix and its oldest-first order unpinned | Test gap | One test for both |
+| 6 | A why reply sent before the answer could repeat on a retried update; rejected taps never answered (spinner) | NIT | Why is answered first; a repeated answer's harmless 400 no longer ends the update early; rejected taps get an empty answer (the fake now refuses a second answer, as Telegram does) |
+| 7 | 13 base-36 characters can exceed bigint; other theoretical edges (Skip twice clears the reason; a reused `update_id`; a reordered pair of edits; two sender processes on one repair) | NIT | Ids above 2^63-1 refused; the rest accepted as written in the report |
+
+My own 37 mutants had all died on the first run, and the review still found a real bug and 16 survivors: a
+clean mutation score says the listed mutants die, not that the list covers the code. The reviewer's list was
+built from the spec's sentences ("never a stale decision"), mine from the code's branches.
+After the fixes: 54 mutants; one survived (no answer to a tap with foreign data: only the rejected-send
+path had a test); test added, 54 of 54 killed.

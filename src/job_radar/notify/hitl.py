@@ -5,7 +5,7 @@ row of `decision_events` (append-only, unique by Telegram's `update_id`); the la
 `human_decisions` view. A message is edited by rebuilding its text from state — the stored send text plus one
 line with the current decision — so an edit is idempotent and a correction replaces the line.
 
-Every decision event bumps `edit_version` on each delivered send of the notification. Whoever edits (the bot
+Every decision event bumps `edit_version` on each send of the notification. Whoever edits (the bot
 right after a tap, the sender as repair) sets `edited_version` to the version it rendered, never to the
 current one: a stale edit that lands late leaves the send behind, and the sender redoes it.
 """
@@ -35,6 +35,7 @@ LABELS = {
 }
 CHOSEN = "✓ "
 CALLBACK_BYTES = 64  # Telegram's limit on callback_data
+MAX_ID = 2**63 - 1
 MESSAGE_CHARS = 4096
 EDIT_ERRORS_DEAD = 3
 NOT_MODIFIED = "message is not modified"
@@ -84,7 +85,10 @@ def parse_callback(data: object) -> Tap | None:
         return None
     if not ref or len(ref) > 13 or any(ch not in _DIGITS for ch in ref):
         return None
-    return Tap(action, int(ref, 36), reason)
+    send_id = int(ref, 36)
+    if send_id > MAX_ID:  # beyond bigint: forged data would make the database raise
+        return None
+    return Tap(action, send_id, reason)
 
 
 def keyboard(send_id: int, label: Label | None) -> dict[str, Any]:
@@ -215,11 +219,10 @@ async def record_tap(
         )
     ) is not None
     if recorded and tap.action != "why":
+        # Every copy, not only delivered ones: a copy still in flight, or `unknown` and later found delivered
+        # by a tap, must catch up once delivered (the repair picks only delivered sends).
         await session.execute(
-            text(
-                "UPDATE notification_sends SET edit_version = edit_version + 1"
-                " WHERE notification_id = :n AND status = 'delivered'"
-            ),
+            text("UPDATE notification_sends SET edit_version = edit_version + 1 WHERE notification_id = :n"),
             {"n": n},
         )
     version = await session.scalar(

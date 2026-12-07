@@ -1,7 +1,9 @@
-"""Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot test-message`."""
+"""Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`."""
 
 import argparse
 import asyncio
+import logging
+import signal
 import sys
 from datetime import UTC, datetime
 
@@ -10,6 +12,7 @@ from job_radar.db import make_engine, make_sessionmaker
 from job_radar.llm.ledger import Ledger
 from job_radar.models import NOTIFICATION_STATUSES
 from job_radar.notify import ops as notify_ops
+from job_radar.notify.bot import Bot, BotStopped
 from job_radar.notify.render import Card, render_vacancy
 from job_radar.notify.telegram import TelegramClient
 from job_radar.steps import ops
@@ -52,6 +55,9 @@ def _parser() -> argparse.ArgumentParser:
 
     bot = sub.add_parser("bot", help="the Telegram bot")
     bot_sub = bot.add_subparsers(dest="bot_command", required=True)
+    bot_sub.add_parser(
+        "run", help="the bot process: long polling, owner-only commands (compose service `bot`)"
+    )
     bot_sub.add_parser("test-message", help="send one sample message to the owner, bypassing the outbox")
     return parser
 
@@ -65,6 +71,42 @@ TEST_CARD = Card(
     first_seen_at=datetime(2026, 12, 7, tzinfo=UTC),
     url="https://jobs.example.com/job/123",
 )
+
+
+async def _run_bot() -> int:
+    """The `bot` service. Exits 0 on SIGTERM/SIGINT, 2 without a token, 3 when Telegram refuses the bot."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = get_settings()
+    if settings.telegram_bot_token is None:
+        print("TELEGRAM_BOT_TOKEN must be set", file=sys.stderr)
+        return 2
+    engine = make_engine(settings.database_url)
+    client = TelegramClient(
+        settings.telegram_bot_token.get_secret_value(), base_url=settings.telegram_api_base
+    )
+    bot = Bot(
+        client,
+        make_sessionmaker(engine),
+        owner_id=settings.telegram_owner_id,
+        daily_cap_usd=settings.llm_daily_cap_usd,
+    )
+    task = asyncio.create_task(bot.run())
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):  # as PID 1 in a container, SIGTERM has no default action
+        loop.add_signal_handler(sig, task.cancel)
+    try:
+        await task
+    except BotStopped as exc:
+        logging.getLogger("job_radar.bot").error("bot stopped: %s", exc)
+        return 3
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+        logging.getLogger("job_radar.bot").info("bot stopped by a signal")
+    finally:
+        await client.close()
+        await engine.dispose()
+    return 0
 
 
 async def _test_message() -> int:
@@ -86,20 +128,6 @@ async def _test_message() -> int:
     print(f"sent, message_id {message['message_id']}")
     print(f"entities Telegram found: {entities} (expected: only the vacancy URL)")
     return 0
-
-
-def _print_outbox_status(st: notify_ops.OutboxStatus) -> None:
-    print("  ".join(f"{k} {v}" for k, v in st.counts.items()))
-    if st.paused_until is not None and st.paused_until > datetime.now(UTC):
-        print(f"PAUSED until {st.paused_until:%Y-%m-%d %H:%M:%S %Z}: {st.pause_reason}")
-    if st.oldest_queued_at is not None:
-        print(f"oldest queued: {(datetime.now(UTC) - st.oldest_queued_at).total_seconds() / 3600:.1f} h")
-    if st.undecided is not None and st.undecided_at is not None:
-        print(f"without a decision (as of {st.undecided_at:%H:%M:%S %Z}): {st.undecided}")
-    if st.counts["unknown"] or st.counts["failed"]:
-        print(
-            "unknown/failed: `job-radar notifications list --status unknown --status failed`, then `resend`"
-        )
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -139,7 +167,12 @@ async def _run(args: argparse.Namespace) -> int:
             )
         elif args.command == "notifications" and args.notifications_command == "status":
             async with sessionmaker() as session:
-                _print_outbox_status(await notify_ops.outbox_status(session))
+                outbox = await notify_ops.outbox_status(session)
+            spent = await Ledger(sessionmaker).spent_today()
+            lines = notify_ops.status_lines(
+                outbox, spent_usd=spent, cap_usd=settings.llm_daily_cap_usd, now=datetime.now(UTC)
+            )
+            print("\n".join(lines))
         elif args.command == "notifications" and args.notifications_command == "list":
             async with sessionmaker() as session:
                 rows = await notify_ops.list_notifications(session, statuses=args.status, limit=args.limit)
@@ -157,6 +190,8 @@ async def _run(args: argparse.Namespace) -> int:
             async with sessionmaker() as session, session.begin():
                 ids = await notify_ops.resend(session, ids=args.ids or None, status=which, force=args.force)
             print(f"queued again: {ids or 'none'}")
+        elif args.command == "bot" and args.bot_command == "run":
+            return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":
             return await _test_message()
         return 0

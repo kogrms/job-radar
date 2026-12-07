@@ -75,6 +75,11 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1â€
   like a shown message (the renderer never sees the decision), so the owner's labels measure recall.
 - **No bot framework:** five Bot API calls on httpx; the token never reaches an error, a log line or the DB.
 - Vacancies left without a decision are counted by cause and announced once a day, not messaged one by one.
+- **The bot process** (compose service `bot`, PR 9b): long polling, no published port, no OpenAI key. It
+  answers only the owner in a private chat (`/start`, `/status`); everyone else is ignored with a log line.
+  Without an owner id it runs in setup mode and logs who sent `/start`. Updates are handled one at a time;
+  the offset lives in memory, so a crash re-delivers the update in hand, and transient faults are retried
+  without moving it. It shares the database with the worker but never writes the sender's state.
 
 ## Data
 

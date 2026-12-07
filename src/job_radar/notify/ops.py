@@ -1,13 +1,16 @@
-"""Operator queries and commands over the outbox (`job-radar notifications ...`; `/status` in PR 9b)."""
+"""Operator queries and commands over the outbox: `job-radar notifications ...` and the bot's `/status`."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from job_radar.models import NOTIFICATION_STATUSES
+from job_radar.notify.render import UNDECIDED_CAUSES, defang
+
+ATTENTION_IDS = 20  # unknown / failed ids listed by status, newest first
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class OutboxStatus:
     oldest_queued_at: datetime | None = None
     undecided: dict[str, int] | None = None  # as of the last enqueue pass
     undecided_at: datetime | None = None
+    attention: dict[str, list[int]] = field(default_factory=dict)  # unknown / failed ids, newest first
 
 
 async def outbox_status(session: AsyncSession) -> OutboxStatus:
@@ -30,6 +34,13 @@ async def outbox_status(session: AsyncSession) -> OutboxStatus:
         )
     ).one()
     oldest = await session.scalar(text("SELECT min(enqueued_at) FROM notifications WHERE status = 'queued'"))
+    attention: dict[str, list[int]] = {}
+    for status in ("unknown", "failed"):
+        rows = await session.execute(
+            text("SELECT id FROM notifications WHERE status = :s ORDER BY id DESC LIMIT :n"),
+            {"s": status, "n": ATTENTION_IDS},
+        )
+        attention[status] = list(rows.scalars())
     return OutboxStatus(
         counts=counts,
         paused_until=state.paused_until,
@@ -37,7 +48,38 @@ async def outbox_status(session: AsyncSession) -> OutboxStatus:
         oldest_queued_at=oldest,
         undecided=state.undecided,
         undecided_at=state.undecided_at,
+        attention=attention,
     )
+
+
+def _age(delta: timedelta) -> str:
+    hours = delta.total_seconds() / 3600
+    return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} days"
+
+
+def status_lines(st: OutboxStatus, *, spent_usd: float, cap_usd: float, now: datetime) -> list[str]:
+    """The text of `job-radar notifications status` and of the bot's `/status` (plain text)."""
+    lines = ["Notifications: " + ", ".join(f"{k} {v}" for k, v in st.counts.items())]
+    if st.paused_until is not None and st.paused_until > now:
+        reason = defang(st.pause_reason or "", 300)  # may quote Telegram's error description
+        lines.append(
+            f"Paused for {_age(st.paused_until - now)} (until {st.paused_until:%Y-%m-%d %H:%M} UTC): {reason}"
+        )
+    if st.oldest_queued_at is not None:
+        lines.append(f"Oldest queued: {_age(now - st.oldest_queued_at)} ago")
+    if st.undecided is not None and st.undecided_at is not None:
+        causes = [f"{UNDECIDED_CAUSES.get(k, k)}: {n}" for k, n in st.undecided.items() if n]
+        lines.append(
+            f"Without a decision ({_age(now - st.undecided_at)} ago): " + ("; ".join(causes) or "none")
+        )
+    for status, ids in st.attention.items():
+        if ids:
+            more = " …" if st.counts.get(status, 0) > len(ids) else ""
+            lines.append(f"{status.capitalize()}: {' '.join(map(str, ids))}{more}")
+    if any(st.attention.values()):
+        lines.append("Resend: job-radar notifications resend <ids> | --unknown | --failed")
+    lines.append(f"LLM spend today (UTC): ${spent_usd:.4f} of ${cap_usd:.2f}")
+    return lines
 
 
 async def list_notifications(

@@ -69,11 +69,17 @@ class TelegramClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def call(self, method: str, params: dict[str, Any]) -> Any:
-        """One Bot API call; returns its `result`."""
+    async def call(self, method: str, params: dict[str, Any], *, read_timeout: float | None = None) -> Any:
+        """One Bot API call; returns its `result`. `read_timeout` overrides the default (long polling)."""
         url = f"{self._base}/bot{self._token}/{method}"
+        base = self._http.timeout
+        timeout = (
+            base
+            if read_timeout is None
+            else httpx.Timeout(connect=base.connect, write=base.write, read=read_timeout, pool=base.pool)
+        )
         try:
-            resp = await self._http.post(url, json=params)
+            resp = await self._http.post(url, json=params, timeout=timeout)
         except _NOT_SENT as exc:
             raise TelegramNotSent(method, type(exc).__name__) from None
         except Exception as exc:  # any other failure, httpx's or not, may hold the URL: keep only its class
@@ -106,3 +112,19 @@ class TelegramClient:
         if not isinstance(result, dict) or not isinstance(result.get("message_id"), int):
             raise TelegramBadResponse("sendMessage", "result without a message_id")
         return result
+
+    async def get_updates(
+        self, offset: int | None, *, timeout_s: int, read_timeout_s: float, allowed_updates: list[str]
+    ) -> list[Any]:
+        """Long polling. Calling with `offset` confirms every update below it (Telegram drops them)."""
+        params: dict[str, Any] = {"timeout": timeout_s, "allowed_updates": allowed_updates}
+        if offset is not None:
+            params["offset"] = offset
+        result = await self.call("getUpdates", params, read_timeout=read_timeout_s)
+        if not isinstance(result, list):
+            raise TelegramBadResponse("getUpdates", "result is not a list")
+        return result
+
+    async def delete_webhook(self) -> None:
+        """Long polling and a webhook exclude each other; pending updates are kept."""
+        await self.call("deleteWebhook", {"drop_pending_updates": False})

@@ -563,3 +563,21 @@ The final rerun then hung for 80 minutes on the "no transaction timeout" mutant:
 lock with nothing to bound it, so the regression it guards would hang CI rather than fail it. The test now
 wraps the claim in `asyncio.timeout(TXN_TIMEOUT_S + 3)`, and the mutation runner has a per-mutant timeout.
 Lesson: a test of a timeout needs its own outer bound.
+
+## 2026-12-07 — PR 9b: invisible characters again; mutation survivors
+
+- **Repeat slip:** writing `tests/test_notify_bot.py`, the `\u` escapes for U+202E, U+200B, U+2028 and
+  U+2060 again came out as the characters themselves, the same mistake logged for PR 9a's render
+  tests the same morning. ruff flagged only the line separator (RUF001); the bidi override passed every
+  check. Found by a non-ASCII scan before commit. **Fix that holds:** `tests/test_source_hygiene.py` fails on
+  any invisible character in tracked code, docs and config (it also found a literal word joiner in
+  `render.py`, written in PR 9a). A lesson in a log did not stop the second slip; a test will. It fired at once: writing this very entry
+  and the decisions entry through a shell heredoc produced the characters again, so the conversion happens
+  in the agent's own output, not in one tool, and only a check on the written file catches it.
+- **Log assertions saw nothing:** alembic's `fileConfig` disabled every logger imported before the test
+  session migrated, the bot's included. PR 9a had worked around it in one test; this time it was fixed once,
+  in `migrations/env.py`.
+- **Mutants:** 38 on a copy; 5 survived the first test version — two owner checks each hidden behind the
+  third, `from exc` on a fatal error while replying, newest-first order of listed ids (one id per list in
+  the test), and setup mode's extra "ignored" line (behaviourally equivalent; pinned anyway). Tests added;
+  38 of 38 killed.

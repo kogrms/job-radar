@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
 
-WORD_JOINER = "⁠"
+WORD_JOINER = "\u2060"
 LINK_CHARS = frozenset(".@/:#$+")
 TITLE_CHARS = 200
 COMPANY_CHARS = 120
@@ -22,7 +22,7 @@ LOCATION_CHARS = 300
 URL_CHARS = 2000
 # Room is left for the reference and PR 10's decision line under Telegram's 4096.
 TEXT_CHARS = 3800
-_HIDDEN = frozenset({"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"})
+HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"})
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,9 @@ def defang(value: str, limit: int) -> str:
     too."""
     value = unicodedata.normalize("NFKC", value)
     visible = "".join(
-        " " if ch.isspace() else ch for ch in value if ch.isspace() or unicodedata.category(ch) not in _HIDDEN
+        " " if ch.isspace() else ch
+        for ch in value
+        if ch.isspace() or unicodedata.category(ch) not in HIDDEN_CATEGORIES
     )
     cut = " ".join(visible.split())[:limit]
     return "".join(ch + WORD_JOINER if ch in LINK_CHARS else ch for ch in cut)
@@ -55,7 +57,7 @@ def safe_link(url: str) -> tuple[str, str] | None:
     userinfo (`user@host`: job links never need it, and it is the classic way to fake a host)."""
     if len(url) > URL_CHARS or "\\" in url:
         return None
-    if any(ch.isspace() or unicodedata.category(ch) in _HIDDEN for ch in url):
+    if any(ch.isspace() or unicodedata.category(ch) in HIDDEN_CATEGORIES for ch in url):
         return None
     try:
         parts = urlsplit(url)

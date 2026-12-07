@@ -690,3 +690,17 @@ out; one was removed, 16 of 16 killed.
 
 **Where it departs from the spec:** with no apply in either part the report says there is nothing to
 estimate, instead of a recall of 0 (TP = FN = 0 makes the ratio undefined).
+
+**After the review (same day; agent-log, PR 10b review).** The reviewer checked the limits against the
+chi-square relation with scipy (outside the repo) for k up to 5000: agreement to 4e-9; the estimator matches
+the spec. Fixed:
+- **No answered sample, no estimate.** With TP > 0 and no sampled notification answered yet, k = 0 printed
+  "recall >= 54%" from no evidence at all; the k = 0 bound assumes the sample was shown and answered. The
+  report now says there is no estimate.
+- The coverage simulation stays as the spec wrote it (>= 93%), but it cannot catch an interval that is too
+  narrow: Garwood's real coverage here is 98-100%, so even a nominal 85% interval passes it. The limits are
+  pinned instead by the published table and by the chi-square values at k = 5, 30, 200 and 1000 to 1e-6,
+  which catch a wrong alpha, a wrong scale and a coarse bisection.
+- A summary in the window is tested (its missing sample rate would have read as "p changed"); `estimate`
+  refuses a rate outside (0, 1); TP = 0 with k > 0 reads "0%: no vacancy you applied to passed the filter".
+- 23 mutants (the first 16, the reviewer's survivors, the fixes): all killed.

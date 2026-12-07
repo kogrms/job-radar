@@ -90,6 +90,9 @@ class Estimate:
 
 
 def estimate(tp: int, k: int, p: float, alpha: float = ALPHA) -> Estimate:
+    if not 0 < p < 1:
+        raise ValueError(f"the sample rate must be in (0, 1), got {p}")
+
     def recall(fn: float) -> float | None:
         return tp / (tp + fn) if tp + fn > 0 else None
 
@@ -115,6 +118,7 @@ class RecallReport:
     undecided: int = 0
     result: Estimate | None = None
     worst: Estimate | None = None
+    no_estimate: str | None = None  # why there is none, when there are notifications
 
 
 async def build_report(session: AsyncSession, *, since: datetime, now: datetime) -> RecallReport:
@@ -145,7 +149,11 @@ async def build_report(session: AsyncSession, *, since: datetime, now: datetime)
         if row.first_decision == "apply":
             report.applied[row.kind] += 1
     report.undecided = sum((await count_undecided(session, since=since, now=now)).values())
-    if report.p is not None:
+    if report.p is not None and report.answered["sample"] == 0:
+        # k = 0 bounds assume the sample was shown and answered; with no answered sample they say nothing
+        # (review, PR 10b: "recall >= 54%" from no evidence at all).
+        report.no_estimate = "no notification from the sample has been answered yet: no estimate"
+    elif report.p is not None:
         tp, k = report.applied["filtered"], report.applied["sample"]
         report.result = estimate(tp, k, report.p)
         # Worst case for the unanswered: every sampled one an apply (more missed), every filtered one a skip.
@@ -160,6 +168,8 @@ def _pct(x: float | None) -> str:
 def _describe(e: Estimate) -> str:
     if e.tp == 0 and e.k == 0:
         return "nothing to estimate yet: no apply in either part"
+    if e.tp == 0:
+        return f"0%: no vacancy you applied to passed the filter (k = {e.k}, FN estimate {e.fn_hat:.1f})"
     if e.one_sided:
         return (
             f"recall >= {_pct(e.lower)} (one-sided 95%; k = 0, so FN <= {fn_bound_k0(e.p):.1f}"
@@ -184,6 +194,9 @@ def report_lines(r: RecallReport) -> list[str]:
         f"Not in the estimate: {not_sent} not sent; sent but unanswered: filtered {r.unanswered['filtered']},"
         f" sample {r.unanswered['sample']}; vacancies without a decision: {r.undecided}"
     )
+    if r.no_estimate is not None:
+        lines.append("Recall: " + r.no_estimate)
+        return lines
     if r.result is None:
         lines.append("No vacancy notifications in the window.")
         return lines

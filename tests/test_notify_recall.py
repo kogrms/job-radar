@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from job_radar import cli
 from job_radar.config import Settings
 from job_radar.db import make_sessionmaker
+from job_radar.notify import recall as recall_module
 from job_radar.notify.enqueue import count_undecided
 from job_radar.notify.recall import RecallError, build_report, estimate, fn_bound_k0, garwood, report_lines
 from tests.test_notify_sender import CHAT, check, seed
@@ -34,6 +35,34 @@ def test_garwood_limits_match_the_published_table(k: int) -> None:
     lower, upper = garwood(k)
     assert lower == pytest.approx(PUBLISHED[k][0], abs=0.002)
     assert upper == pytest.approx(PUBLISHED[k][1], abs=0.002)
+
+
+# The chi-square relation, computed independently with scipy (review, PR 10b): lower = chi2.ppf(a/2, 2k)/2,
+# upper = chi2.ppf(1 - a/2, 2k + 2)/2. Tight enough to catch a wrong alpha, scale or bisection tolerance.
+CHI_SQUARE = {
+    5: (1.62348639, 11.66833208),
+    30: (20.2408740, 42.8268654),
+    200: (173.240882681, 229.721981665),
+    1000: (938.97301841, 1063.95213602),
+}
+
+
+@pytest.mark.parametrize("k", sorted(CHI_SQUARE))
+def test_garwood_limits_match_the_chi_square_relation_to_1e6(k: int) -> None:
+    lower, upper = garwood(k)
+    assert lower == pytest.approx(CHI_SQUARE[k][0], abs=1e-6)
+    assert upper == pytest.approx(CHI_SQUARE[k][1], abs=1e-6)
+
+
+@pytest.mark.parametrize("p", [0.0, 1.0, -0.1, 1.5])
+def test_the_sample_rate_must_be_a_rate(p: float) -> None:
+    with pytest.raises(ValueError, match="sample rate"):
+        estimate(5, 1, p)
+
+
+def test_no_apply_through_the_filter_reads_as_such() -> None:
+    line = recall_module._describe(estimate(0, 7, 0.3))
+    assert line.startswith("0%: no vacancy you applied to passed the filter") and "interval" not in line
 
 
 def test_the_k0_bound_is_the_exact_binomial_one() -> None:
@@ -137,6 +166,14 @@ async def window(db: AsyncEngine) -> None:
     ]
     for nid, (status, taps) in enumerate(plan, 1):
         await outcome(db, nid, status, *taps)
+    async with db.begin() as conn:  # a summary in the window: no sample rate, never counted
+        await conn.execute(
+            text(
+                "INSERT INTO notifications (kind, summary_date, enqueued_at, status)"
+                " VALUES ('summary', '2026-12-07', :at, 'sent')"
+            ),
+            {"at": T0},
+        )
 
 
 def test_the_report_against_a_hand_computed_window(db_url: str) -> None:
@@ -160,6 +197,29 @@ def test_the_report_against_a_hand_computed_window(db_url: str) -> None:
         assert any(
             line.startswith("Worst case (unanswered: sample as apply, filtered as skip): recall 23%")
             for line in lines
+        )
+
+    check(db_url, scenario)
+
+
+def test_no_answered_sample_gives_no_estimate(db_url: str) -> None:
+    """k = 0 bounds assume the sample was answered; with nothing answered there is no evidence at all."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        await seed(db, [posting(f"f{i}", "Belgrade") for i in range(3)], kind="filtered")
+        await seed(
+            db, [posting(f"s{i}", "Belgrade") for i in range(2)], kind="sample", at=T0 + timedelta(seconds=1)
+        )
+        for nid in (1, 2, 3):
+            await outcome(db, nid, "sent", "apply")
+        for nid in (4, 5):
+            await outcome(db, nid, "sent")
+        async with make_sessionmaker(db)() as session:
+            r = await build_report(session, since=T0 - timedelta(days=1), now=T0)
+        assert r.result is None and r.worst is None
+        assert (
+            report_lines(r)[-1]
+            == "Recall: no notification from the sample has been answered yet: no estimate"
         )
 
     check(db_url, scenario)

@@ -653,3 +653,20 @@ clean mutation score says the listed mutants die, not that the list covers the c
 built from the spec's sentences ("never a stale decision"), mine from the code's branches.
 After the fixes: 54 mutants; one survived (no answer to a tap with foreign data: only the rejected-send
 path had a test); test added, 54 of 54 killed.
+
+## 2026-12-07 — The live database migrated to unmerged branches' schema
+
+- **What happened:** repeating the CI steps before each commit of PRs 9a, 9b and 10a, the agent ran
+  `alembic upgrade head` with the default settings, which point at the live `job_radar` database, not the test
+  one. In CI that step migrates a throwaway database; locally it applied the 9a and 10a migrations to the
+  owner's running stack. Nothing broke until Docker restarted (the Mac slept; all containers exited 255 at
+  14:27 UTC): db, redis and Langfuse came back on their own, worker and api had no restart policy and stayed
+  down — and api, built from main, could not have started anyway, since its `alembic upgrade head` does not
+  know the live database's revision. The owner noticed the stopped containers.
+- **Damage:** none to data. The new tables were empty; existing tables were not changed.
+- **Fix (owner's OK):** the live database downgraded to main's revision (`9447097a46bc`, only the empty
+  notification tables dropped; 4313 vacancies intact), worker and api started and given `unless-stopped`
+  (also in compose, branch `fix-restart-policy`), `/health` 200, crons running.
+- **Rule (CLAUDE.md):** the local `alembic upgrade head` step targets `job_radar_test` only; the live
+  database is migrated, downgraded or written only with the owner's OK. The mistake: "run CI exactly as
+  ci.yml does" was followed to the letter, and the letter did not say which database CI's step touches.

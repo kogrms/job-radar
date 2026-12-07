@@ -105,7 +105,10 @@ def make_steps(db: AsyncEngine, chain: list[Any] | None = None, **kwargs: Any) -
 async def reset(db: AsyncEngine) -> None:
     async with db.begin() as conn:
         await conn.execute(
-            text("TRUNCATE llm_calls, step_runs, vacancy_events, vacancies, boards RESTART IDENTITY")
+            text(
+                "TRUNCATE notification_sends, notifications, llm_calls, step_runs,"
+                " vacancy_events, vacancies, boards RESTART IDENTITY"
+            )
         )
 
 
@@ -525,5 +528,33 @@ def test_steps_status_counts(db_url: str) -> None:
             status = await steps_status(session, lease_seconds=2)
         assert ("eligibility_rules", "done", 2) in status.counts
         assert status.stuck_running == 0 and status.oldest_waiting_human_s is None
+
+    check(db_url, scenario)
+
+
+def test_a_worker_never_claims_steps_missing_from_its_chain(db_url: str) -> None:
+    """PR 9 fix: a worker without the LLM steps (no API key) used to claim their rows, raise KeyError on
+    each and burn their attempts until they failed as exhausted; low-id rows of missing steps filled
+    batches."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        await fetch(db, T0, [posting(str(i), "Belgrade") for i in range(1, 52)])
+        async with db.begin() as conn:  # 51 rows of a step this worker does not have, lowest ids first
+            for vid in range(1, 52):
+                await conn.execute(
+                    text(
+                        "INSERT INTO step_runs (vacancy_id, step, input_hash, status, attempts)"
+                        " VALUES (:v, 'eligibility_llm', 'h', 'pending', 0)"
+                    ),
+                    {"v": vid},
+                )
+        steps = make_steps(db, attempt_cap=2, batch_size=10)
+        await steps.reconcile()  # now one eligibility_rules row per vacancy, behind the 51 missing-step rows
+        first = await steps.drain()
+        assert first == {"done": 10}, "rows of a present step run in the first batch"
+        for _ in range(8):
+            await steps.drain()
+        missing = [r for r in await runs(db) if r.step == "eligibility_llm"]
+        assert {(r.status, r.attempts) for r in missing} == {("pending", 0)}
 
     check(db_url, scenario)

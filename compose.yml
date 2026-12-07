@@ -77,6 +77,12 @@ services:
       ELIGIBILITY_REASONING_EFFORT: ${ELIGIBILITY_REASONING_EFFORT:-}
       ELIGIBILITY_SHADOW_SALT: ${ELIGIBILITY_SHADOW_SALT:-}
       ELIGIBILITY_MAX_OUTPUT_TOKENS: ${ELIGIBILITY_MAX_OUTPUT_TOKENS:-}
+      # Notifications (spec PR 9): the crons do nothing until all three of token, owner id and NOTIFY_SINCE
+      # are set. TELEGRAM_API_BASE points at a fake server for demos; empty means the real API.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
+      TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-}
+      NOTIFY_SINCE: ${NOTIFY_SINCE:-}
       BOARDS_FILE: /config/boards.yml
     volumes:
       # Only the board list, read-only. The rest of the private dir never enters a container.

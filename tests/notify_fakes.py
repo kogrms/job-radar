@@ -1,0 +1,168 @@
+"""Fakes for the notification tests: Telegram on httpx.MockTransport, a clock, a decision step.
+
+`FakeTelegram` plays one scripted action per sendMessage call (then answers ok) and keeps every message that
+"arrived", so a test counts what the owner would see — including messages Telegram delivered before failing
+the response.
+"""
+
+import asyncio
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+
+from job_radar.models import StepRun, Vacancy
+from job_radar.notify.telegram import TelegramClient
+from job_radar.steps.base import PermanentStepError, RunContext, StepInput, StepOutcome, input_hash
+
+TOKEN = "123456:SECRET-test-token-do-not-log"
+
+
+class FakeClock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+    async def sleep(self, seconds: float) -> None:
+        self.advance(seconds)
+
+
+# Actions: "ok"; ("status", code, description, retry_after); "connect_error"; "pool_timeout";
+# "read_timeout_after_delivery"; ("deliver_then_status", code); "broken_body"; "raise"; ("hang", seconds);
+# ("slow", fake_clock_seconds) = delivered, but the call takes that long on the fake clock.
+Action = Any
+
+
+@dataclass
+class FakeTelegram:
+    script: list[Action] = field(default_factory=list)
+    default: Action = "ok"
+    arrived: list[str] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    clock: FakeClock | None = None
+    next_message_id: int = 1000
+
+    def client(self, **kwargs: Any) -> TelegramClient:
+        return TelegramClient(
+            TOKEN, base_url="https://telegram.test", transport=httpx.MockTransport(self._handle), **kwargs
+        )
+
+    def _ok(self, params: dict[str, Any]) -> httpx.Response:
+        self.next_message_id += 1
+        message = {
+            "message_id": self.next_message_id,
+            "chat": {"id": params["chat_id"]},
+            "text": params["text"],
+        }
+        return httpx.Response(200, json={"ok": True, "result": message})
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
+        params = json.loads(request.content)
+        self.calls.append(params)
+        self.urls.append(str(request.url))
+        action = self.script.pop(0) if self.script else self.default
+        if action == "ok":
+            self.arrived.append(params["text"])
+            return self._ok(params)
+        if action == "connect_error":
+            raise httpx.ConnectError("connection refused", request=request)
+        if action == "pool_timeout":
+            raise httpx.PoolTimeout("no free connection", request=request)
+        if action == "read_timeout_after_delivery":
+            self.arrived.append(params["text"])
+            raise httpx.ReadTimeout("read timed out", request=request)
+        if action == "broken_body":
+            self.arrived.append(params["text"])
+            return httpx.Response(200, content=b"<html>gateway</html>")
+        if action == "raise":
+            raise RuntimeError(f"unexpected failure for {request.url}")
+        kind = action[0]
+        if kind == "status":
+            _, code, description, retry_after = action
+            body: dict[str, Any] = {"ok": False, "error_code": code, "description": description}
+            if retry_after is not None:
+                body["parameters"] = {"retry_after": retry_after}
+            return httpx.Response(code, json=body)
+        if kind == "deliver_then_status":
+            self.arrived.append(params["text"])
+            return httpx.Response(action[1], json={"ok": False, "description": "Internal Server Error"})
+        if kind == "hang":
+            await asyncio.sleep(action[1])
+            self.arrived.append(params["text"])
+            return self._ok(params)
+        if kind == "slow":
+            assert self.clock is not None
+            self.clock.advance(action[1])
+            self.arrived.append(params["text"])
+            return self._ok(params)
+        raise AssertionError(f"unknown action {action!r}")
+
+
+class FakeDecisionStep:
+    """Stands in for `eligibility_llm`: the decision comes from `decide(location_raw)`, and locations in
+    `fail_on` fail the run permanently. Bumping `version` re-runs it on unchanged content."""
+
+    name = "eligibility_llm"
+    cost_estimate_usd = 0.0
+
+    def __init__(self, decide: Callable[[str], str], *, fail_on: frozenset[str] = frozenset()) -> None:
+        self.decide = decide
+        self.fail_on = fail_on
+        self.version = "t1"
+
+    def build_input(self, vacancy: Vacancy, upstream: StepRun | None) -> StepInput | None:
+        if upstream is None or upstream.result is None:
+            return None
+        payload = {"location_raw": vacancy.location_raw, "rules": upstream.result["label"]}
+        return StepInput(payload=payload, hash=input_hash(self.name, self.version, payload))
+
+    async def run(self, payload: dict[str, Any], ctx: RunContext) -> StepOutcome:
+        if payload["location_raw"] in self.fail_on:
+            raise PermanentStepError("induced failure")
+        decision = self.decide(payload["location_raw"])
+        return StepOutcome(
+            result={
+                "decision": decision,
+                "vetoed_by_rules": False,
+                "llm": {"model": "fake", "label": decision, "reason": "fake", "evidence": None},
+                "rules": {"version": "rules-v2", "label": payload["rules"], "rule": "fake", "evidence": None},
+            },
+            prompt_version="fake-v1",
+        )
+
+
+def decision_by_prefix(location: str) -> str:
+    """`yes ...` → yes, `no ...` → no, anything else → unclear."""
+    head = location.split(" ", 1)[0]
+    return head if head in ("yes", "no") else "unclear"
+
+
+class FakeRulesStep:
+    """Stands in for `eligibility_rules`: always `unclear`; locations in `fail_on` fail permanently."""
+
+    name = "eligibility_rules"
+    version = "t1"
+    cost_estimate_usd = 0.0
+
+    def __init__(self, *, fail_on: frozenset[str] = frozenset()) -> None:
+        self.fail_on = fail_on
+
+    def build_input(self, vacancy: Vacancy, upstream: StepRun | None) -> StepInput | None:
+        payload = {"location_raw": vacancy.location_raw}
+        return StepInput(payload=payload, hash=input_hash(self.name, self.version, payload))
+
+    async def run(self, payload: dict[str, Any], ctx: RunContext) -> StepOutcome:
+        if payload["location_raw"] in self.fail_on:
+            raise PermanentStepError("induced failure")
+        return StepOutcome(
+            result={"label": "unclear", "rule": "fake", "evidence": None}, prompt_version="r-fake"
+        )

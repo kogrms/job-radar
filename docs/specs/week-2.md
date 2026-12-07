@@ -333,7 +333,8 @@ capped at 60 s per attempt. Either process can die without stopping the other.
 
 **CLI added in PR 9:** `job-radar notifications resend …`, `job-radar notifications list [--status …]`, `job-radar bot
 test-message`. **Size:** if PR 9's diff grows past ~1500 lines, the bot process moves to its own PR after the
-sender (enqueue and the sender are tested without it).
+sender (enqueue and the sender are tested without it). **Split applied (2026-12-07):** PR 9a = engine fix, tables, enqueue, sender,
+client, CLI (~2600 lines with tests); PR 9b = the bot process and the compose `bot` service.
 
 **Off switch.** The two crons run only when `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID` and `NOTIFY_SINCE` are set
 and the worker's chain has `eligibility_llm` (an API key); otherwise they do nothing and log once. **Deploy:** PR 9

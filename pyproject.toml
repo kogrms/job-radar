@@ -18,6 +18,7 @@ dependencies = [
     "pyyaml>=6.0.3",
     "openai>=3.52,<4",
     "httpx2>=2.16,<3",
+    "tzdata>=2026.6",
 ]
 
 [dependency-groups]

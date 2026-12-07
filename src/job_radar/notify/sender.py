@@ -1,0 +1,323 @@
+"""The sender: sweep, claim, send once, record (docs/specs/week-2.md, PR 9; decisions.md 2026-12-07).
+
+At-most-once. The sender never repeats a send: only a closed list of outcomes means "certainly not
+delivered" and puts the notification back in the queue; everything else leaves it `unknown`, listed in
+`/status`, and only the owner's `resend` queues it again. A rare visible gap is cheaper than duplicates and
+the machinery that bounds them.
+
+arq does not stop two passes from overlapping (cron job ids are per scheduled slot), so every send is claimed
+in the database: one short transaction under an advisory lock checks the gate and binds a `sending` send row
+to the notification, then the request goes out with no transaction open, then the outcome is written fenced
+on the send id. All times come from the injected clock, never the database's `now()`.
+
+`failpoint` is a test hook between the claim and the request; crash tests raise a BaseException from it.
+"""
+
+import asyncio
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from job_radar.notify.enqueue import BELGRADE, count_undecided
+from job_radar.notify.render import Card, render_summary, render_vacancy
+from job_radar.notify.telegram import TelegramAPIError, TelegramClient, TelegramNotSent
+from job_radar.steps.engine import _rowcount
+
+log = logging.getLogger(__name__)
+
+Clock = Callable[[], datetime]
+Sleeper = Callable[[float], Awaitable[None]]
+
+DAY_START, DAY_END = time(9), time(21)  # Europe/Belgrade
+HOURLY_CAP = 15  # messages in any rolling 60 minutes
+SPACING = timedelta(seconds=1.1)  # Telegram's per-chat limit is about one message a second
+SWEEP_AFTER = timedelta(seconds=60)  # arq kills a pass at 60 s: no live pass holds a send this old
+SEND_DEADLINE_S = 20.0
+LAST_CLAIM_AFTER = timedelta(seconds=30)  # 30 s + one 20 s send < arq's 60 s timeout
+PAUSE_BASE_S, PAUSE_MAX_S = 60, 1800  # doubling pause for outages and unknown outcomes
+GLOBAL_PAUSE_S = 3600  # the bot cannot reach the chat (blocked, wrong token or owner id)
+RATE_LIMIT_PAUSE_S = 60  # a 429 without retry_after
+# pg_advisory_xact_lock key of the claim; never taken together with the engine's budget lock.
+_SENDER_LOCK_KEY = 0x6A72_6E73
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class Claimed:
+    notification_id: int
+    send_id: int
+    text: str
+
+
+@dataclass(frozen=True)
+class Blocked:
+    reason: str  # night | paused | hourly_cap | empty
+
+
+@dataclass(frozen=True)
+class Wait:
+    seconds: float
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What a send attempt means for the notification.
+
+    kind: `delivered`; `requeue` (certainly not delivered, a global condition: pause, retry later);
+    `failed` (Telegram refused this message); `unknown` (may have been delivered: never resent automatically).
+    """
+
+    kind: str
+    error: str | None = None
+    message_id: int | None = None
+    pause_s: float | None = None  # fixed pause; None with `doubling` False means no pause
+    doubling: bool = False
+
+
+def classify(exc: BaseException) -> Outcome:
+    """The closed whitelist of "certainly not delivered"; everything else is `unknown`."""
+    error = f"{type(exc).__name__}: {exc}"[:500]
+    if isinstance(exc, TelegramAPIError):
+        if exc.status == 429:
+            return Outcome("requeue", error, pause_s=exc.retry_after or RATE_LIMIT_PAUSE_S)
+        chat_gone = exc.status == 400 and "chat not found" in exc.description.lower()
+        # 404: wrong token or API base; Telegram processed nothing.
+        if exc.status in (401, 403, 404) or chat_gone:
+            return Outcome("requeue", error, pause_s=GLOBAL_PAUSE_S)
+        if exc.status == 400:
+            return Outcome("failed", error)
+        return Outcome("unknown", error, doubling=True)  # every 5xx: Telegram has answered 500 and sent
+    if isinstance(exc, TelegramNotSent):
+        return Outcome("requeue", error, doubling=True)
+    return Outcome("unknown", error, doubling=True)
+
+
+class Sender:
+    def __init__(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        telegram: TelegramClient,
+        *,
+        chat_id: int,
+        since: datetime,
+        clock: Clock = utcnow,
+        sleep: Sleeper = asyncio.sleep,
+        failpoint: Callable[[str], None] | None = None,
+        deadline_s: float = SEND_DEADLINE_S,
+    ) -> None:
+        self.sessionmaker = sessionmaker
+        self.telegram = telegram
+        self.chat_id = chat_id
+        self.since = since
+        self.clock = clock
+        self.sleep = sleep
+        self._failpoint = failpoint
+        self.deadline_s = deadline_s
+
+    def _fp(self, name: str) -> None:
+        if self._failpoint is not None:
+            self._failpoint(name)
+
+    async def run_pass(self) -> dict[str, int]:
+        """Sweep, then claim-send-record until the gate closes, the queue is empty or 30 s have passed."""
+        counts: Counter[str] = Counter()
+        start = self.clock()
+        counts["swept"] = await self.sweep()
+        while self.clock() - start < LAST_CLAIM_AFTER:
+            got, cancelled = await self.claim()
+            counts["cancelled_closed"] += cancelled
+            if isinstance(got, Wait):
+                await self.sleep(got.seconds)
+                continue
+            if isinstance(got, Blocked):
+                counts[got.reason] += 1
+                break
+            self._fp("after_claim")
+            outcome = await self.send(got)
+            await self.record(got, outcome)
+            counts[outcome.kind] += 1
+        return {k: v for k, v in counts.items() if v}
+
+    async def sweep(self) -> int:
+        """Sends `sending` for over a minute belong to a dead pass: their outcome is unknown. Runs every
+        pass, before the gate (so also at night and while paused). A stall makes a false `unknown`, never a
+        resend."""
+        now = self.clock()
+        async with self.sessionmaker() as session, session.begin():
+            swept = (
+                await session.execute(
+                    text(
+                        "UPDATE notification_sends SET status = 'unknown', finished_at = :now,"
+                        " error = 'no outcome recorded within 60 s (the pass died)'"
+                        " WHERE status = 'sending' AND started_at < :cutoff RETURNING id, notification_id"
+                    ),
+                    {"now": now, "cutoff": now - SWEEP_AFTER},
+                )
+            ).all()
+            for send_id, notification_id in swept:
+                await session.execute(
+                    text(
+                        "UPDATE notifications SET status = 'unknown'"
+                        " WHERE id = :n AND current_send_id = :s AND status = 'sending'"
+                    ),
+                    {"n": notification_id, "s": send_id},
+                )
+            if swept:
+                await self._pause_doubling(session, now, "a pass died mid-send")
+        return len(swept)
+
+    async def claim(self) -> tuple[Claimed | Blocked | Wait, int]:
+        """Check the gate and bind the next queued notification to a new `sending` send row. Returns the claim
+        (or why not) and how many notifications of closed vacancies were cancelled on the way."""
+        now = self.clock()
+        cancelled = 0
+        async with self.sessionmaker() as session, session.begin():
+            await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SENDER_LOCK_KEY})
+            local = now.astimezone(BELGRADE).time()
+            if not DAY_START <= local < DAY_END:
+                return Blocked("night"), 0
+            paused_until = await session.scalar(text("SELECT paused_until FROM sender_state WHERE id = 1"))
+            if paused_until is not None and paused_until > now:
+                return Blocked("paused"), 0
+            in_hour = await session.scalar(
+                text(
+                    "SELECT count(*) FROM notification_sends"
+                    " WHERE status IN ('delivered', 'unknown', 'sending') AND started_at > :since"
+                ),
+                {"since": now - timedelta(hours=1)},
+            )
+            if in_hour >= HOURLY_CAP:
+                return Blocked("hourly_cap"), 0
+            last = await session.scalar(text("SELECT max(started_at) FROM notification_sends"))
+            if last is not None and now - last < SPACING:
+                # Capped: a clock that jumped back must not stall the pass for longer than one spacing.
+                return Wait(min((SPACING - (now - last)).total_seconds(), SPACING.total_seconds())), 0
+
+            while True:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT n.id, n.kind, v.closed_at, v.title, v.company, v.location_raw, v.url,"
+                            " v.first_seen_at, b.source FROM notifications n"
+                            " LEFT JOIN vacancies v ON v.id = n.vacancy_id"
+                            " LEFT JOIN boards b ON b.id = v.board_id"
+                            " WHERE n.status = 'queued'"
+                            " ORDER BY n.kind != 'summary', n.backlog, v.first_seen_at, n.id"
+                            " LIMIT 1 FOR UPDATE OF n SKIP LOCKED"
+                        )
+                    )
+                ).first()
+                if row is None:
+                    return Blocked("empty"), cancelled
+                if row.kind != "summary" and row.closed_at is not None:
+                    await session.execute(
+                        text("UPDATE notifications SET status = 'cancelled_closed' WHERE id = :n"),
+                        {"n": row.id},
+                    )
+                    cancelled += 1
+                    continue
+                send_id = await session.scalar(
+                    text(
+                        "INSERT INTO notification_sends (notification_id, status, started_at, chat_id)"
+                        " VALUES (:n, 'sending', :now, :chat) RETURNING id"
+                    ),
+                    {"n": row.id, "now": now, "chat": self.chat_id},
+                )
+                assert send_id is not None
+                body = await self._render(session, row, send_id, now)
+                await session.execute(
+                    text("UPDATE notification_sends SET text = :t WHERE id = :s"), {"t": body, "s": send_id}
+                )
+                await session.execute(
+                    text("UPDATE notifications SET status = 'sending', current_send_id = :s WHERE id = :n"),
+                    {"s": send_id, "n": row.id},
+                )
+                return Claimed(row.id, send_id, body), cancelled
+
+    async def _render(self, session: AsyncSession, row: Any, send_id: int, now: datetime) -> str:
+        if row.kind == "summary":
+            return render_summary(await count_undecided(session, since=self.since, now=now), send_id)
+        card = Card(row.title, row.company, row.location_raw, row.source, row.first_seen_at, row.url)
+        return render_vacancy(card, send_id)
+
+    async def send(self, claimed: Claimed) -> Outcome:
+        """The one request, outside any transaction, under a hard total deadline."""
+        try:
+            async with asyncio.timeout(self.deadline_s):
+                message = await self.telegram.send_message(self.chat_id, claimed.text)
+        except Exception as exc:  # every failure is classified; unmapped ones are `unknown`
+            outcome = classify(exc)
+            log.warning("send %s: %s -> %s", claimed.send_id, outcome.error, outcome.kind)
+            return outcome
+        return Outcome("delivered", message_id=message["message_id"])
+
+    async def record(self, claimed: Claimed, outcome: Outcome) -> None:
+        """Write the outcome fenced on the send: a pass whose send was swept or resent meanwhile changes
+        nothing, except that a late `delivered` upgrades its own send row (and its notification if that is
+        still `unknown` on this send)."""
+        now = self.clock()
+        send_status, notification_status = {
+            "delivered": ("delivered", "sent"),
+            "requeue": ("rejected", "queued"),
+            "failed": ("rejected", "failed"),
+            "unknown": ("unknown", "unknown"),
+        }[outcome.kind]
+        from_statuses = ["sending", "unknown"] if outcome.kind == "delivered" else ["sending"]
+        params = {"s": claimed.send_id, "n": claimed.notification_id, "now": now}
+        async with self.sessionmaker() as session, session.begin():
+            fenced = _rowcount(
+                await session.execute(
+                    text(
+                        "UPDATE notification_sends SET status = :st, finished_at = :now, error = :err,"
+                        " message_id = :mid WHERE id = :s AND status = ANY(:from)"
+                    ),
+                    {
+                        **params,
+                        "st": send_status,
+                        "err": outcome.error,
+                        "mid": outcome.message_id,
+                        "from": from_statuses,
+                    },
+                )
+            )
+            if not fenced:
+                log.warning("send %s: outcome %s arrived too late, ignored", claimed.send_id, outcome.kind)
+                return
+            await session.execute(
+                text(
+                    "UPDATE notifications SET status = :st"
+                    " WHERE id = :n AND current_send_id = :s AND status = ANY(:from)"
+                ),
+                {**params, "st": notification_status, "from": from_statuses},
+            )
+            if outcome.kind == "delivered":
+                await session.execute(text("UPDATE sender_state SET pause_step = 0 WHERE id = 1"))
+            elif outcome.doubling:
+                await self._pause_doubling(session, now, outcome.error or outcome.kind)
+            elif outcome.pause_s is not None:
+                await self._pause(session, now, outcome.pause_s, outcome.error or outcome.kind)
+
+    async def _pause(self, session: AsyncSession, now: datetime, seconds: float, reason: str) -> None:
+        # GREATEST: a shorter pause never cuts a longer one short.
+        await session.execute(
+            text(
+                "UPDATE sender_state SET paused_until = GREATEST(paused_until, :until), pause_reason = :r"
+                " WHERE id = 1"
+            ),
+            {"until": now + timedelta(seconds=seconds), "r": reason[:500]},
+        )
+
+    async def _pause_doubling(self, session: AsyncSession, now: datetime, reason: str) -> None:
+        step = await session.scalar(
+            text("UPDATE sender_state SET pause_step = pause_step + 1 WHERE id = 1 RETURNING pause_step - 1")
+        )
+        await self._pause(session, now, min(PAUSE_BASE_S * 2 ** min(step or 0, 10), PAUSE_MAX_S), reason)

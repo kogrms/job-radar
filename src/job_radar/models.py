@@ -1,12 +1,14 @@
 """Database schema. Migrations are generated from this metadata (alembic revision --autogenerate)."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Numeric,
@@ -34,6 +36,9 @@ LLM_CALL_OUTCOMES = (
     "out_of_credits",  # the provider says the prepaid balance is empty: the budget gate pauses LLM steps
 )
 LLM_CALL_ROLES = ("primary", "shadow")
+NOTIFICATION_KINDS = ("filtered", "sample", "summary")
+NOTIFICATION_STATUSES = ("queued", "sending", "sent", "unknown", "failed", "cancelled_closed")
+SEND_STATUSES = ("sending", "delivered", "rejected", "unknown")
 
 
 class Base(DeclarativeBase):
@@ -193,3 +198,99 @@ class LLMCall(Base):
     latency_ms: Mapped[int | None] = mapped_column()
     request_id: Mapped[str | None] = mapped_column(String(128))
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class Notification(Base):
+    """The outbox (docs/specs/week-2.md, PR 9): one row per vacancy, ever, or one per Belgrade date for the
+    daily summary. Enqueued from a `done` eligibility decision by a cron, never by a step.
+
+    The decision snapshot is what a later label is about, so it never changes after enqueue. At-most-once:
+    a send whose outcome is unknown leaves the row `unknown`; only the owner's `resend` queues it again.
+    """
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        CheckConstraint(f"kind IN {NOTIFICATION_KINDS!r}", name="kind_known"),
+        CheckConstraint(f"status IN {NOTIFICATION_STATUSES!r}", name="status_known"),
+        CheckConstraint(
+            "(kind = 'summary' AND vacancy_id IS NULL AND summary_date IS NOT NULL)"
+            " OR (kind != 'summary' AND vacancy_id IS NOT NULL AND summary_date IS NULL"
+            " AND decision IS NOT NULL AND decision_run_id IS NOT NULL)",
+            name="kind_fields",
+        ),
+        # Only an unfiltered `no` is a sample; `yes` / `unclear` are always `filtered`.
+        CheckConstraint(
+            "kind != 'sample' OR (decision = 'no' AND sample_draw < sample_p)", name="sample_is_drawn_no"
+        ),
+        CheckConstraint("kind != 'filtered' OR decision IN ('yes', 'unclear')", name="filtered_is_shown"),
+        UniqueConstraint("vacancy_id"),
+        Index(
+            "uq_notifications_summary_date",
+            "summary_date",
+            unique=True,
+            postgresql_where=text("kind = 'summary'"),
+        ),
+        Index("ix_notifications_queued", "status", postgresql_where=text("status = 'queued'")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    vacancy_id: Mapped[int | None] = mapped_column(ForeignKey("vacancies.id"))
+    summary_date: Mapped[date | None] = mapped_column(Date)
+    # Released by lowering NOTIFY_SINCE below the go-live value: queued behind fresh vacancies.
+    backlog: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # Decision snapshot at enqueue time.
+    decision: Mapped[str | None] = mapped_column(String(16))
+    decision_run_id: Mapped[int | None] = mapped_column(ForeignKey("step_runs.id"))
+    snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)  # both verdicts, quotes, veto, versions
+    # The unfiltered sample of `no` decisions (draw < p); recorded for every vacancy row, so the sample
+    # can be re-derived and checked.
+    sample_p: Mapped[float | None] = mapped_column(Float)
+    sample_salt: Mapped[str | None] = mapped_column(String(32))
+    sample_draw: Mapped[float | None] = mapped_column(Float)
+    enqueued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    # The send this row is (or was last) bound to. Outcome writes are fenced on it. No FK: the two tables
+    # would reference each other.
+    current_send_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class NotificationSend(Base):
+    """One attempt to send a notification. `sending` rows are counted by the hourly cap like delivered ones:
+    a message may be on its way. A `rejected` attempt (certainly not delivered) is not counted."""
+
+    __tablename__ = "notification_sends"
+    __table_args__ = (
+        CheckConstraint(f"status IN {SEND_STATUSES!r}", name="status_known"),
+        Index("ix_notification_sends_started_at", "started_at"),
+        Index("ix_notification_sends_notification", "notification_id"),
+        Index("ix_notification_sends_sending", "status", postgresql_where=text("status = 'sending'")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    notification_id: Mapped[int] = mapped_column(ForeignKey("notifications.id"))
+    status: Mapped[str] = mapped_column(String(16))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str | None] = mapped_column(Text)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    error: Mapped[str | None] = mapped_column(Text)  # what Telegram or the transport said; never a URL
+
+
+class SenderState(Base):
+    """The sender's single row, seeded by the migration; written by the notification crons only."""
+
+    __tablename__ = "sender_state"
+    __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False, default=1)
+    paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pause_reason: Mapped[str | None] = mapped_column(Text)
+    # Doubling pause for outages: the next pause is 60 s * 2**pause_step (capped); reset on any delivery.
+    pause_step: Mapped[int] = mapped_column(default=0, server_default="0")
+    # NOTIFY_SINCE as it was when the crons first ran; vacancies first seen before it are `backlog`.
+    live_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Vacancies without a decision, by cause, as of the last enqueue pass (read by /status).
+    undecided: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    undecided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

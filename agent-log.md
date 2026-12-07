@@ -519,3 +519,14 @@ the summary line said one test failed. The commit touched no code and six later 
 so the failure is a flaky test, not a regression — but its name was cut off by `tail -1` and is unknown. Rule added
 to CLAUDE.md: never pipe a check into `tail`/`grep`/`head` in a chain; run it unpiped or under `pipefail`. The
 flaky test: card 0011.
+
+## 2026-12-07 — PR 9a: mutation survivors, and `.env` copied into a scratch copy
+
+- **Three of 24 mutants survived the first test version:** an unfenced send-row write (the stale-pass test did
+  not check the old send row or the pause after the late writes), the hourly cap not counting `sending` rows
+  (only a timing-dependent race test covered it), and pending work counted as "held" at once (no young pending
+  run in the counts test). Each test was strengthened; the rerun killed all 24. Lesson (again): a test that
+  passes is not a test that checks; the mutation run is what tells them apart.
+- **Slip:** building the repo copy for the mutation run, the author (me) copied `.env` (it holds the API key)
+  into the session scratchpad, out of habit, though the tests read env vars only. Removed within the same
+  command sequence, never printed or read. Rule kept: the copy gets tracked files only.

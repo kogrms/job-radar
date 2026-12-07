@@ -27,6 +27,7 @@ from job_radar.llm.pricing import cost_usd
 from job_radar.llm.provider import LLMPermanentError, LLMTransientError, Usage
 from job_radar.models import LLMCall
 from job_radar.steps.chain import (
+    PREVIEW_PROFILE,
     STEP_NAMES,
     build_chain,
     llm_worst_case_per_vacancy_usd,
@@ -152,9 +153,11 @@ def test_cost_estimate_reserves_the_shadow_only_when_it_can_run() -> None:
     assert 0 < without < with_shadow
 
 
-def test_chain_order_with_an_llm(settings: Settings) -> None:
-    chain = build_chain(settings, LLM(FakeProvider(), None))  # type: ignore[arg-type]
-    assert [s.name for s in chain] == ["eligibility_rules", "eligibility_llm", "extract"]
+def test_chain_order_with_an_llm(settings: Settings, tmp_path: Path) -> None:
+    (tmp_path / "profile.md").write_text(PREVIEW_PROFILE)
+    with_profile = settings.model_copy(update={"profile_file": tmp_path / "profile.md"})
+    chain = build_chain(with_profile, LLM(FakeProvider(), None))  # type: ignore[arg-type]
+    assert [s.name for s in chain] == ["eligibility_rules", "eligibility_llm", "extract", "fit"]
     assert list(STEP_NAMES) == [s.name for s in chain]
 
 
@@ -180,8 +183,10 @@ def test_the_step_is_built_from_its_own_settings() -> None:
     assert (other.reasoning_effort, other.max_output_tokens) == ("medium", 123)
 
 
-def test_the_backfill_preview_counts_both_llm_steps(settings: Settings) -> None:
-    chain = build_chain(settings, LLM(FakeProvider(), None))  # type: ignore[arg-type]
+def test_the_backfill_preview_counts_every_llm_step(settings: Settings, tmp_path: Path) -> None:
+    (tmp_path / "profile.md").write_text(PREVIEW_PROFILE)
+    with_profile = settings.model_copy(update={"profile_file": tmp_path / "profile.md"})
+    chain = build_chain(with_profile, LLM(FakeProvider(), None))  # type: ignore[arg-type]
     expected = sum(s.cost_estimate_usd for s in chain if s.name != "eligibility_rules")
     assert llm_worst_case_per_vacancy_usd(settings) == pytest.approx(expected)
 

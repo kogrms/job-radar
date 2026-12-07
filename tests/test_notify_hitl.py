@@ -864,3 +864,36 @@ def test_why_after_a_decision_shows_verdicts_quotes_and_the_sample_mark_defanged
                 assert raw not in shown_text
 
     check(db_url, scenario)
+
+
+def test_why_shows_the_shadow_fit_only_after_a_decision(db_url: str) -> None:
+    """The fit verdict is measured against the owner's taps: shown before them it would steer them."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [vid] = await seed(db, [posting("1", "Belgrade")])
+        fit = {
+            "fit": "low",
+            "role": "other",
+            "reason": "data engineering at evil.com",
+            "evidence": "ETL " + HOSTILE,
+        }
+        async with db.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                    " VALUES (:v, 'fit', 'h', 'done', CAST(:r AS jsonb))"
+                ),
+                {"v": vid, "r": json.dumps(fit)},
+            )
+        await sender(db, tg, clock).run_pass()
+        [s] = await sends(db)
+        bot = make_bot(tg, db, clock)
+        before = await why_answer(db, tg, bot, s, 1)
+        assert "Fit" not in before and "data engineering" not in before
+        await tap(bot, tg, press(2, callback_data("skip", s.id), s.message_id))
+        after = await why_answer(db, tg, bot, s, 3)
+        assert "Fit (shadow, does not filter): low as other: data engineering at evil" in after
+        assert "evil.com" not in after and chr(0x202E) not in after  # defanged like every shown field
+
+    check(db_url, scenario)

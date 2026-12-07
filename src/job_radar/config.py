@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     telegram_api_base: str = "https://api.telegram.org"
     notify_since: datetime | None = None
 
+    # Fit against the owner's profile (week 3, shadow: shown in Why, never filters). Without a profile file
+    # the step is left out of the chain. The profile is private: compose mounts only this one file.
+    profile_file: Path | None = None
+    fit_model: str = "gpt-6-luna"
+    fit_reasoning_effort: str | None = "low"
+    fit_max_output_tokens: int = 1000
+
     # Private data (past decisions, vacancy texts, labels). Never copied into the repo; unset in CI.
     private_dir: Path | None = None
     # Boards to poll (YAML, see examples/boards.yml). Personal, so it lives in the private dir.

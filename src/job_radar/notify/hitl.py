@@ -10,6 +10,7 @@ right after a tap, the sender as repair) sets `edited_version` to the version it
 current one: a stale edit that lands late leaves the send behind, and the sender redoes it.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -157,7 +158,9 @@ async def record_tap(
         await session.execute(
             text(
                 "SELECT s.id, s.status, s.chat_id, s.message_id, s.text, n.id AS notification_id, n.kind,"
-                " n.decision, n.snapshot, n.sample_p, v.closed_at, v.location_raw, v.first_seen_at, b.source"
+                " n.decision, n.snapshot, n.sample_p, v.closed_at, v.location_raw, v.first_seen_at, b.source,"
+                " (SELECT f.result FROM step_runs f WHERE f.vacancy_id = v.id AND f.step = 'fit'"
+                "  AND f.status = 'done' ORDER BY f.id DESC LIMIT 1) AS fit"
                 " FROM notification_sends s JOIN notifications n ON n.id = s.notification_id"
                 " LEFT JOIN vacancies v ON v.id = n.vacancy_id LEFT JOIN boards b ON b.id = v.board_id"
                 " WHERE s.id = :s FOR UPDATE OF n"
@@ -279,9 +282,22 @@ def why_text(row: Any, label: Label | None) -> str:
         f" {quote(rules.get('rule'))}",
         f"Rules quote: {quote(rules.get('evidence'))}",
         f"Rules veto: {'yes' if snap.get('vetoed_by_rules') else 'no'}",
+        *_fit_lines(row.fit, quote),
         *facts,
     ]
     return "\n".join(lines)[:MESSAGE_CHARS]
+
+
+def _fit_lines(fit: dict[str, Any] | None, quote: Callable[[object], str]) -> list[str]:
+    """The shadow fit verdict (week 3): shown only after a decision, so it cannot steer the label it is
+    measured against."""
+    if not fit:
+        return ["Fit (shadow): not computed yet"]
+    return [
+        f"Fit (shadow, does not filter): {quote(fit.get('fit'))} as {quote(fit.get('role'))}:"
+        f" {quote(fit.get('reason'))}",
+        f"Fit quote: {quote(fit.get('evidence'))}",
+    ]
 
 
 def edit_failure(exc: BaseException) -> str:

@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
+from job_radar.fit.report import build_fit_report, fit_lines
 from job_radar.llm.ledger import Ledger
 from job_radar.models import NOTIFICATION_STATUSES
 from job_radar.notify import ops as notify_ops
@@ -67,6 +68,10 @@ def _parser() -> argparse.ArgumentParser:
     report_sub = report.add_subparsers(dest="report_command", required=True)
     recall_parser = report_sub.add_parser("recall", help="the filter's recall, from the unfiltered sample")
     recall_parser.add_argument(
+        "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
+    )
+    fit_parser = report_sub.add_parser("fit", help="the shadow fit verdict against your decisions")
+    fit_parser.add_argument(
         "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
     )
     return parser
@@ -212,6 +217,10 @@ async def _run(args: argparse.Namespace) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             print("\n".join(recall.report_lines(built)))
+        elif args.command == "report" and args.report_command == "fit":
+            since = datetime.combine(args.since, datetime.min.time(), tzinfo=BELGRADE)
+            async with sessionmaker() as session:
+                print("\n".join(fit_lines(await build_fit_report(session, since=since))))
         elif args.command == "bot" and args.bot_command == "run":
             return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":

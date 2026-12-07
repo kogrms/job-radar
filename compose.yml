@@ -87,9 +87,12 @@ services:
       TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-}
       NOTIFY_SINCE: ${NOTIFY_SINCE:-}
       BOARDS_FILE: /config/boards.yml
+      PROFILE_FILE: /config/profile.md
+      FIT_MODEL: ${FIT_MODEL:-}
     volumes:
-      # Only the board list, read-only. The rest of the private dir never enters a container.
+      # Only the board list and the profile, read-only. The rest of the private dir never enters a container.
       - ${BOARDS_FILE_HOST:-./examples/boards.yml}:/config/boards.yml:ro
+      - ${PROFILE_FILE_HOST:-./examples/profile.md}:/config/profile.md:ro
 
   bot:
     <<: *app

@@ -58,6 +58,11 @@ Raw vacancy text is stored at collection time, always (lesson from week 0: close
 - A check's exit code is the verdict: never pipe a check command (`pytest`, `ruff`, `mypy`) into `tail`,
   `grep` or `head` inside an `&&` chain — the pipe returns the last command's status, so a failure passes.
   Run checks unpiped, or under `set -o pipefail` (2026-12-06: a commit went through with a failing test).
+- The CI step `alembic upgrade head` runs locally against the test database only
+  (`DATABASE_URL=postgresql+asyncpg://job_radar:job_radar@localhost:5433/job_radar_test`): the default URL is
+  the live `job_radar` database, and migrations of an unmerged branch there break the running stack's own
+  migration on start (2026-12-07: `api` could not start after a Docker restart). Never migrate, downgrade or
+  write the live database without the owner's OK.
 - A claim in `docs/decisions.md` about failure behaviour ("X never fails the step", "Y does not burn
   attempts") ships with a test that fails if the claim is false (PR 7 review: two such claims were untrue).
 - Mutation checks run on a temporary copy of the repo, never on the working tree; run the unmutated copy first as a

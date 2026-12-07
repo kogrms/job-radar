@@ -80,6 +80,11 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1â€
   Without an owner id it runs in setup mode and logs who sent `/start`. Updates are handled one at a time;
   the offset lives in memory, so a crash re-delivers the update in hand, and transient faults are retried
   without moving it. It shares the database with the worker but never writes the sender's state.
+- **Labels (PR 10a).** A delivered vacancy message has apply / skip / why (and a reason row after a skip).
+  Every tap is an append-only row of `decision_events`, unique by Telegram's `update_id`; the label is the
+  `human_decisions` view (current decision, its reason, the first decision for recall). Messages are edited by
+  rebuilding them from state, so edits are idempotent; the bot edits right after a tap, and the sender repairs
+  any message whose edit did not land, inside the sending window, one edit per claim slot.
 
 ## Data
 

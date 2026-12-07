@@ -434,6 +434,9 @@ shown whatever its stack or seniority — PR 10's skip reasons are the labels sc
   are also shown as a worst case: counted as apply in the sample, skip in the filtered part. A window in which p
   changed is refused. Vacancies without a decision never enter; their count is printed beside it.
 
+**Split applied (2026-12-07):** PR 10a = buttons, events, the label view, edits and their repair, why;
+PR 10b = the recall report (it reads only what 10a stores).
+
 **Verify:** fake Telegram: apply; skip then reason; reason after a restart; a reason after an apply → ignored;
 double taps on every button; a re-delivered update → one event; a correction keeps both events, replaces the
 decision line (one line, never two) and changes the current label but not the first-decision label; a skip at 22:00

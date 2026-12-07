@@ -54,6 +54,10 @@ class FakeTelegram:
     updates: list[dict[str, Any]] = field(default_factory=list)  # pending on Telegram's side
     poll_script: list[Action] = field(default_factory=list)  # per getUpdates call, then "updates"
     webhook_script: list[Action] = field(default_factory=list)  # per deleteWebhook call, then ok
+    edit_script: list[Action] = field(default_factory=list)  # per editMessageText call, then Telegram's rules
+    # What the owner's chat shows: message_id -> {"text", "reply_markup"}; edits change it.
+    messages: dict[int, dict[str, Any]] = field(default_factory=dict)
+    answers: list[dict[str, Any]] = field(default_factory=list)  # answerCallbackQuery calls
     # Every call: (method, params, httpx timeout extension).
     requests: list[tuple[str, dict[str, Any], dict[str, Any]]] = field(default_factory=list)
 
@@ -67,6 +71,10 @@ class FakeTelegram:
 
     def _ok(self, params: dict[str, Any]) -> httpx.Response:
         self.next_message_id += 1
+        self.messages[self.next_message_id] = {
+            "text": params["text"],
+            "reply_markup": params.get("reply_markup"),
+        }
         message = {
             "message_id": self.next_message_id,
             "chat": {"id": params["chat_id"]},
@@ -97,6 +105,22 @@ class FakeTelegram:
             self.updates = [u for u in self.updates if u["update_id"] >= offset]
         return httpx.Response(200, json={"ok": True, "result": list(self.updates)})
 
+    def _edit(self, request: httpx.Request, params: dict[str, Any]) -> httpx.Response:
+        action = self.edit_script.pop(0) if self.edit_script else "ok"
+        if action != "ok":
+            return self._error(action, request)
+        shown = self.messages.get(params["message_id"])
+        if shown is None:
+            return self._error(("status", 400, "Bad Request: message to edit not found", None), request)
+        new = {"text": params["text"], "reply_markup": params.get("reply_markup")}
+        if new == shown:
+            description = (
+                "Bad Request: message is not modified: specified new message content and reply markup"
+            )
+            return self._error(("status", 400, description, None), request)
+        self.messages[params["message_id"]] = new
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": params["message_id"]}})
+
     async def _handle(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
         params = json.loads(request.content)
@@ -108,6 +132,17 @@ class FakeTelegram:
             action = self.webhook_script.pop(0) if self.webhook_script else "ok"
             if action != "ok":
                 return self._error(action, request)
+            return httpx.Response(200, json={"ok": True, "result": True})
+        if method == "editMessageText":
+            return self._edit(request, params)
+        if method == "answerCallbackQuery":
+            answered = {a["callback_query_id"] for a in self.answers}
+            self.answers.append(params)
+            if params["callback_query_id"] in answered:  # Telegram takes one answer per query
+                description = (
+                    "Bad Request: query is too old and response timeout expired or query ID is invalid"
+                )
+                return self._error(("status", 400, description, None), request)
             return httpx.Response(200, json={"ok": True, "result": True})
         assert method == "sendMessage", method
         self.calls.append(params)
@@ -121,6 +156,7 @@ class FakeTelegram:
             raise httpx.PoolTimeout("no free connection", request=request)
         if action == "read_timeout_after_delivery":
             self.arrived.append(params["text"])
+            self._ok(params)  # it is in the chat, with its buttons
             raise httpx.ReadTimeout("read timed out", request=request)
         if action == "broken_body":
             self.arrived.append(params["text"])

@@ -10,6 +10,10 @@ in the database: one short transaction under an advisory lock checks the gate an
 to the notification, then the request goes out with no transaction open, then the outcome is written fenced
 on the send id. All times come from the injected clock, never the database's `now()`.
 
+Repair edits (PR 10) share the claim: a delivered send whose message shows an older decision than its
+`edit_version` is edited inside the window, one edit per claim slot, under the same lock and spacing, not
+counted in the hourly message cap.
+
 A pass must end inside arq's 60 s timeout: no claim starts after 30 s, a send has a 20 s deadline, and every
 transaction here runs under `transaction_timeout` (4 s; Postgres 17), so 30 + 4 + 20 + 4 < 60. Recording the
 outcome is shielded from cancellation, so a pass killed by that timeout still writes what it learned.
@@ -29,6 +33,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from job_radar.notify.enqueue import BELGRADE, count_undecided
+from job_radar.notify.hitl import current_label, edit_text, keyboard, record_edit
 from job_radar.notify.render import Card, render_summary, render_vacancy
 from job_radar.notify.telegram import TelegramAPIError, TelegramClient, TelegramNotSent
 from job_radar.steps.engine import _rowcount
@@ -62,6 +67,19 @@ class Claimed:
     notification_id: int
     send_id: int
     text: str
+    markup: dict[str, Any] | None = None  # the buttons; none on a summary
+
+
+@dataclass(frozen=True)
+class ClaimedEdit:
+    """A repair: rebuild the delivered message from current state and edit it."""
+
+    send_id: int
+    chat_id: int
+    message_id: int
+    version: int
+    text: str
+    markup: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -148,6 +166,10 @@ class Sender:
             if isinstance(got, Blocked):
                 counts[got.reason] += 1
                 break
+            if isinstance(got, ClaimedEdit):
+                error = await self.edit(got)
+                counts["edit_" + await asyncio.shield(self.record_edit(got, error))] += 1
+                continue
             self._fp("after_claim")
             outcome = await self.send(got)
             # Shielded: if arq cancels the pass now, the outcome is still written (a delivered message must
@@ -185,7 +207,7 @@ class Sender:
                 await self._pause_doubling(session, now, "a pass died mid-send")
         return len(swept)
 
-    async def claim(self) -> tuple[Claimed | Blocked | Wait, int]:
+    async def claim(self) -> tuple[Claimed | ClaimedEdit | Blocked | Wait, int]:
         """Check the gate and bind the next queued notification to a new `sending` send row. Returns the claim
         (or why not) and how many notifications of closed vacancies were cancelled first."""
         now = self.clock()
@@ -208,6 +230,20 @@ class Sender:
             paused_until = await session.scalar(text("SELECT paused_until FROM sender_state WHERE id = 1"))
             if paused_until is not None and paused_until > now:
                 return Blocked("paused"), cancelled
+            # Claims and edits share the spacing.
+            last = await session.scalar(
+                text(
+                    "SELECT GREATEST((SELECT max(started_at) FROM notification_sends),"
+                    " (SELECT last_edit_at FROM sender_state WHERE id = 1))"
+                )
+            )
+            # A `last` in the future means the clock went back: spacing it would stall every claim until real
+            # time caught up, so it is ignored.
+            if last is not None and timedelta(0) <= now - last < SPACING:
+                return Wait((SPACING - (now - last)).total_seconds()), cancelled
+            repair = await self._claim_edit(session, now)
+            if repair is not None:
+                return repair, cancelled
             in_hour = await session.scalar(
                 text(
                     "SELECT count(*) FROM notification_sends"
@@ -217,17 +253,13 @@ class Sender:
             )
             if in_hour >= HOURLY_CAP:
                 return Blocked("hourly_cap"), cancelled
-            last = await session.scalar(text("SELECT max(started_at) FROM notification_sends"))
-            if last is not None and now - last < SPACING:
-                # Capped: a clock that jumped back must not stall the pass for longer than one spacing.
-                return Wait(min((SPACING - (now - last)).total_seconds(), SPACING.total_seconds())), cancelled
 
             # A vacancy that closed after the bulk cancel above (milliseconds ago) is still sent: harmless.
             row = (
                 await session.execute(
                     text(
                         "SELECT n.id, n.kind, v.title, v.company, v.location_raw, v.url,"
-                        " v.first_seen_at, b.source FROM notifications n"
+                        " v.first_seen_at, v.closed_at, b.source FROM notifications n"
                         " LEFT JOIN vacancies v ON v.id = n.vacancy_id"
                         " LEFT JOIN boards b ON b.id = v.board_id"
                         " WHERE n.status = 'queued'"
@@ -254,7 +286,40 @@ class Sender:
                 text("UPDATE notifications SET status = 'sending', current_send_id = :s WHERE id = :n"),
                 {"s": send_id, "n": row.id},
             )
-            return Claimed(row.id, send_id, body), cancelled
+            if row.kind == "summary":
+                return Claimed(row.id, send_id, body, None), cancelled
+            # A resend of a notification the owner already decided shows that decision (review, PR 10a): the
+            # stored text stays the bare one, so later edits rebuild from it.
+            label = await current_label(session, row.id)
+            shown = edit_text(body, label, row.closed_at is not None)
+            return Claimed(row.id, send_id, shown, keyboard(send_id, label)), cancelled
+
+    async def _claim_edit(self, session: AsyncSession, now: datetime) -> ClaimedEdit | None:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT s.id, s.chat_id, s.message_id, s.text, s.edit_version, s.notification_id,"
+                    " v.closed_at"
+                    " FROM notification_sends s JOIN notifications n ON n.id = s.notification_id"
+                    " LEFT JOIN vacancies v ON v.id = n.vacancy_id"
+                    " WHERE s.status = 'delivered' AND s.edited_version < s.edit_version AND NOT s.edit_dead"
+                    " AND s.message_id IS NOT NULL AND s.text IS NOT NULL"
+                    " ORDER BY s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED"
+                )
+            )
+        ).first()
+        if row is None:
+            return None
+        await session.execute(text("UPDATE sender_state SET last_edit_at = :now WHERE id = 1"), {"now": now})
+        label = await current_label(session, row.notification_id)
+        return ClaimedEdit(
+            send_id=row.id,
+            chat_id=row.chat_id,
+            message_id=row.message_id,
+            version=row.edit_version,
+            text=edit_text(row.text, label, row.closed_at is not None),
+            markup=keyboard(row.id, label),
+        )
 
     async def _render(self, session: AsyncSession, row: Any, send_id: int, now: datetime) -> str:
         if row.kind == "summary":
@@ -266,12 +331,42 @@ class Sender:
         """The one request, outside any transaction, under a hard total deadline."""
         try:
             async with asyncio.timeout(self.deadline_s):
-                message = await self.telegram.send_message(self.chat_id, claimed.text)
+                message = await self.telegram.send_message(
+                    self.chat_id, claimed.text, reply_markup=claimed.markup
+                )
         except Exception as exc:  # every failure is classified; unmapped ones are `unknown`
             outcome = classify(exc)
             log.warning("send %s: %s -> %s", claimed.send_id, outcome.error, outcome.kind)
             return outcome
         return Outcome("delivered", message_id=message["message_id"])
+
+    async def edit(self, claimed: ClaimedEdit) -> BaseException | None:
+        """The repair edit, outside any transaction, under the send deadline. Returns the failure, if any."""
+        try:
+            async with asyncio.timeout(self.deadline_s):
+                await self.telegram.edit_message_text(
+                    claimed.chat_id, claimed.message_id, claimed.text, reply_markup=claimed.markup
+                )
+        except Exception as exc:
+            log.warning("edit of send %s: %s: %s", claimed.send_id, type(exc).__name__, exc)
+            return exc
+        return None
+
+    async def record_edit(self, claimed: ClaimedEdit, error: BaseException | None) -> str:
+        """What the edit achieved. A transient failure pauses the sender as a failed send would (a 429 for its
+        retry_after, an unreachable chat for an hour, an outage doubling); the edit is redone later."""
+        now = self.clock()
+        async with self.sessionmaker() as session, session.begin():
+            await _bounded(session)
+            result = await record_edit(session, claimed.send_id, claimed.version, error)
+            if result == "transient" and error is not None:
+                outcome = classify(error)
+                reason = f"edit: {outcome.error}"
+                if outcome.pause_s is not None:
+                    await self._pause(session, now, outcome.pause_s, reason)
+                else:
+                    await self._pause_doubling(session, now, reason)
+        return result
 
     async def record(self, claimed: Claimed, outcome: Outcome) -> None:
         """Write the outcome fenced on the send: a pass whose send was swept or resent meanwhile changes

@@ -604,3 +604,62 @@ and one change of behaviour:
 - The failure classes are pinned by one table test; every log line built from a stranger's input is tested
   with a hostile name.
 - 59 mutants (the first 38, the reviewer's survivors, the 409 grace): all killed.
+
+## 2026-12-07 — PR 10a: buttons, decision events, labels, edits
+
+**Context.** PR 9 delivers one message per shown vacancy; the owner's taps on them are the labels PR 10's
+recall report and later evals need. Spec: docs/specs/week-2.md, PR 10 (draft 10, approved 2026-12-06).
+
+**Decision.**
+- **Split.** PR 10a stores and shows decisions; PR 10b is the recall report, which only reads what 10a stores.
+- **Buttons** apply / skip / why on every delivered vacancy message, the current choice marked, a reason row
+  (location / stack / seniority / company / other) while the decision is skip; none on a summary.
+  `callback_data` is the action and the send id in base 36 (a resend is a second send row, so a tap names its
+  exact message); anything else is refused.
+- **`decision_events` is append-only**, unique by `update_id`; a re-delivered update stores nothing and is
+  still answered. **The label is the `human_decisions` view**: the current decision is the latest apply/skip by
+  event id, its reason the latest reason after that skip, and the first apply/skip is kept for recall.
+- **Edits are rebuilt from state**: the stored send text plus one decision line, sent with the keyboard. Each
+  decision event bumps `edit_version` on every delivered copy; the bot edits the tapped message at any hour; the
+  sender repairs any copy whose `edited_version` is behind (set to the version an edit rendered, never to the
+  current one, so a stale edit landing late is redone).
+- **Why** is a reply message: before the first decision it shows only the vacancy's own facts, the same for a
+  sampled `no` and a `yes`; after it, the snapshot, both verdicts and quotes (defanged), the veto, the sample.
+
+**Where PR 10a departs from the spec, and why:**
+- **A tap on a send still `sending` waits** (retried as transient) instead of marking it delivered: the
+  sender's own record of that send would then be fenced out and leave the notification `sending` for good.
+  The outcome lands within the 20 s send deadline (60 s at worst, the sweep).
+- **Only deterministic refusals count toward `edit_dead`** (3). The spec counted "any other error"; a 429, a
+  5xx or a network fault would then kill a message's edits after one short outage. A transient failure of a
+  repair pauses the sender like a failed send (429: `retry_after`; an unreachable chat: an hour; else
+  doubling) and the edit is redone; a failure of the bot's edit is left to the repair and does not hold the bot.
+- **Repairs come before new messages** in a claim, after the night, pause and spacing checks and before the
+  hourly cap (which they do not count toward).
+- **A tap whose message id differs from its send's** is refused: the callback names a send, and that send
+  is a different message.
+- **Why is a reply, not a popup**: `answerCallbackQuery` alerts hold 200 characters. Why taps are events
+  (action `why`) but bump no version.
+
+**Fixed in PR 9a's sender on the way.** The spacing check treated a last claim in the future (a clock that went
+back) as "too recent" on every claim, so nothing was sent until real time caught up; capping each wait at
+1.1 s, as the 2026-12-07 entry said, did not prevent that. A last mark in the future is now ignored (tested).
+
+**Verification.** 49 tests (real Postgres, a fake Telegram that keeps what the chat shows and answers "not
+modified" / "not found" as Telegram does, the real sender and bot), then 37 mutants on a copy, including two
+on the view itself (recreated in the test database for the run): all killed. Every edited text stays under
+4096 characters (tested at the field limits). The real-bot check waits for the owner's token.
+
+**After the review (same day; agent-log, PR 10a review).**
+- **A resend shows the decision already made.** The claim renders the current label onto the message (the
+  stored text stays bare, so edits rebuild from it), and every decision bumps `edit_version` on *every* copy
+  of the notification, not only delivered ones: a copy in flight or `unknown` during a tap is repaired once it
+  is delivered. Before, a resent copy came with blank buttons and nothing ever fixed it.
+- **The bot answers why first**, then replies; a second answer to one query (a retried update) is Telegram's
+  harmless 400 and no longer ends the update before the reply went out. Taps it will not act on get an empty
+  answer, so the button's spinner stops.
+- Callback data naming an id above bigint is refused.
+- Tests for the view's ordering and reasons, the defanging of every field why shows, the `current_send_id`
+  guard of a tap, and the repair's order and "closed" line.
+- 54 mutants (the first 37, the reviewer's non-equivalent survivors, the fixes; four on the view): one
+  survived (an unanswered tap with foreign data), a test was added, 54 of 54 killed.

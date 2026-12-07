@@ -40,7 +40,7 @@ async def reset_all(db: AsyncEngine) -> None:
         await conn.execute(
             text(
                 "UPDATE sender_state SET paused_until = NULL, pause_reason = NULL, pause_step = 0,"
-                " live_since = NULL, undecided = NULL, undecided_at = NULL"
+                " live_since = NULL, undecided = NULL, undecided_at = NULL, last_edit_at = NULL"
             )
         )
 
@@ -775,5 +775,23 @@ def test_a_claim_gives_up_instead_of_outliving_the_pass(db_url: str) -> None:
                     await sender(db, FakeTelegram(), FakeClock(DAY)).claim()
             assert asyncio.get_running_loop().time() - started < sender_module.TXN_TIMEOUT_S + 2
             await holder.rollback()
+
+    check(db_url, scenario)
+
+
+def test_a_clock_that_went_back_does_not_stall_sending(db_url: str) -> None:
+    """Spacing applies only to a last claim or edit up to 1.1 s in the past; one in the future (the clock went
+    back) would otherwise make every claim wait until real time caught up, and nothing would be sent."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        await seed_n(db, 3)
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE sender_state SET last_edit_at = :future"), {"future": DAY + timedelta(hours=2)}
+            )
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        counts = await sender(db, tg, clock).run_pass()
+        assert counts["delivered"] == 3
+        assert clock.now - DAY < timedelta(seconds=5)  # spaced among themselves, not stalled
 
     check(db_url, scenario)

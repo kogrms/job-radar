@@ -22,6 +22,7 @@ the review) are not escapes.
 | 2026-11-17 | 7 LLM client + extract | Sonnet 5.5 | 9 | 5 | 2 | 2 | 0 | 0 known |
 | 2026-12-07 | 9a notifications outbox + sender | Sonnet 5.5 | 12 | 3 | 5 | 4 | 0 | 0 known |
 | 2026-12-07 | 9b bot process | Sonnet 5.5 | 7 | 0 | 5 | 2 | 0 | 0 known |
+| 2026-12-07 | 10a buttons, events, edits | Sonnet 5.5 | 7 | 1 | 4 | 2 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
@@ -619,3 +620,66 @@ grace. Three survived the first rerun, each pointing at something real:
 - "409 run not reset after a success" passed by coincidence: both versions stopped on the same backoff
   step. The test now has quiet polling between the two runs of conflicts.
 After that: 59 of 59 killed.
+
+## 2026-12-07 — PR 10a: a test reset hid a real stall
+
+- **What happened:** after adding `sender_state.last_edit_at`, half the suite suddenly sent nothing. The test
+  reset did not clear the new column, so one test's next-morning time leaked into the others as a "last edit"
+  in the future. The leak was a test bug (reset fixed); what it exposed was real: the 9a sender's spacing check
+  waited on every claim while the last mark was in the future, so a clock that went back would stop all
+  sending. decisions.md (9a) had claimed the 1.1 s cap prevented exactly that; no test checked it. Fixed and
+  tested. Lesson: a claim about failure behaviour in decisions.md needs a test (the CLAUDE.md rule) — this one
+  slipped through two reviews because it read as obviously true.
+- **Mutants:** 37 on a copy; all killed on the first run (the edit, why and copy tests were written against
+  the mutant list before it ran).
+
+## 2026-12-07 — PR 10a review (Sonnet, 59 mutants of its own, 9 of them on the view)
+
+Verdict: 9a/9b's guarantees intact (at-most-once, cap, window, pause, offset, owner checks); why before a
+decision does not leak the sample; one real bug; 16 of 59 mutants survived, several equivalent.
+
+| # | Finding | Verdict | Fix |
+|---|---|---|---|
+| 1 | A resend after a decision arrived with blank buttons and no decision line, and nothing repaired it (a new send starts at version 0; bumps touched only delivered sends) | **Real bug** | The claim renders the current label (text stored bare); bumps reach every copy, so one in flight or `unknown` catches up once delivered; tests for both |
+| 2 | View semantics unpinned: order by event id vs `update_id`, the latest vs the first reason, the `decisions` count | Test gap | A later tap with a lower `update_id`; two reasons in a row twice; the count asserted |
+| 3 | Why's `location_raw` (shown before a decision) and the model/rules version strings could lose defang unnoticed | Test gap (security) | Hostile values in every shown field, before and after a decision |
+| 4 | The `current_send_id` guard of a tap untested in the case it exists for (copy 1 unknown, resend unknown, tap on copy 1) | Test gap | That scenario: the notification stays `unknown` |
+| 5 | The repair's "closed" suffix and its oldest-first order unpinned | Test gap | One test for both |
+| 6 | A why reply sent before the answer could repeat on a retried update; rejected taps never answered (spinner) | NIT | Why is answered first; a repeated answer's harmless 400 no longer ends the update early; rejected taps get an empty answer (the fake now refuses a second answer, as Telegram does) |
+| 7 | 13 base-36 characters can exceed bigint; other theoretical edges (Skip twice clears the reason; a reused `update_id`; a reordered pair of edits; two sender processes on one repair) | NIT | Ids above 2^63-1 refused; the rest accepted as written in the report |
+
+My own 37 mutants had all died on the first run, and the review still found a real bug and 16 survivors: a
+clean mutation score says the listed mutants die, not that the list covers the code. The reviewer's list was
+built from the spec's sentences ("never a stale decision"), mine from the code's branches.
+After the fixes: 54 mutants; one survived (no answer to a tap with foreign data: only the rejected-send
+path had a test); test added, 54 of 54 killed.
+
+## 2026-12-07 — The live database migrated to unmerged branches' schema
+
+- **What happened:** repeating the CI steps before each commit of PRs 9a, 9b and 10a, the agent ran
+  `alembic upgrade head` with the default settings, which point at the live `job_radar` database, not the test
+  one. In CI that step migrates a throwaway database; locally it applied the 9a and 10a migrations to the
+  owner's running stack. Nothing broke until Docker restarted (the Mac slept; all containers exited 255 at
+  14:27 UTC): db, redis and Langfuse came back on their own, worker and api had no restart policy and stayed
+  down — and api, built from main, could not have started anyway, since its `alembic upgrade head` does not
+  know the live database's revision. The owner noticed the stopped containers.
+- **Damage:** none to data. The new tables were empty; existing tables were not changed.
+- **Fix (owner's OK):** the live database downgraded to main's revision (`9447097a46bc`, only the empty
+  notification tables dropped; 4313 vacancies intact), worker and api started and given `unless-stopped`
+  (also in compose, branch `fix-restart-policy`), `/health` 200, crons running.
+- **Rule (CLAUDE.md):** the local `alembic upgrade head` step targets `job_radar_test` only; the live
+  database is migrated, downgraded or written only with the owner's OK. The mistake: "run CI exactly as
+  ci.yml does" was followed to the letter, and the letter did not say which database CI's step touches.
+
+## 2026-12-07 — A commit went through over a failing personal-data gate
+
+- **What happened:** commit `0d3bfce` was made and pushed although the personal-data scan of its staged diff
+  reported a hit. The command was `gate; echo "pd rc=$?" && git commit`: `echo` always succeeds, so the
+  `&&` ran the commit whatever the gate said. Every commit of the day had been chained that way; the gate had
+  simply passed each time before.
+- **Damage:** none. The hit was "Langfuse", the stack's own service, in the agent-log line about the Docker
+  restart (already on 9b's reviewed list); checked in the pushed commit.
+- **Same class as** the `| tail` entry (2026-12-06): an exit code that is printed instead of obeyed. The
+  CLAUDE.md rule already covers it ("a check's exit code is the verdict"); the slip was not the rule but
+  wrapping the gate in an `echo` for readability. Now: `gate [allowlist] && git commit`, with the exit code
+  shown only after the chain, never inside it.

@@ -704,3 +704,28 @@ the spec. Fixed:
 - A summary in the window is tested (its missing sample rate would have read as "p changed"); `estimate`
   refuses a rate outside (0, 1); TP = 0 with k > 0 reads "0%: no vacancy you applied to passed the filter".
 - 23 mutants (the first 16, the reviewer's survivors, the fixes): all killed.
+
+## 2026-12-07 — Week 3 starts with fit, in shadow
+
+**Context.** The first live evening: 15 notifications, 2 applies, 13 skips, every skip with the reason
+"stack". The eligibility filter did its job (no "location" skip); what it lets through is mostly the wrong
+role (data engineering, DevOps, QA, security, Salesforce, mobile, C++). A rule on the extracted stack would
+not separate them: the owner applied to a Java/Go staff role and skipped a Python/AWS back-end one.
+
+**Decision.**
+- **A `fit` step after `extract`**: luna judges one posting against the owner's profile (target roles,
+  core stack, a "not a fit" list) and answers high / low / unclear with a verbatim quote from the posting and
+  the role it matches. The profile is private (`PROFILE_FILE`, compose mounts only that file into the worker;
+  `examples/profile.md` shows the shape); its hash and the prompt's are in the step input, so editing either
+  re-runs the step. Without a profile the step is left out of the chain.
+- **Shadow.** It filters nothing yet. It is shown only in Why after the owner has decided — shown before, it
+  would steer the very labels it is measured against. `job-radar report fit --since DATE` tables it against
+  the owner's first decisions and says what filtering `low` would have cost (applies lost) and saved (skips).
+  It may filter once that table holds enough decisions to trust (the plan's 50+ negatives) and the sample of
+  rejected vacancies keeps measuring what it loses.
+- **No shadow model, no eval set yet**: the owner's taps are the eval; a frozen set comes in week 4.
+- The profile goes to the LLM provider with each posting (no name or contact details in it); the owner
+  decided on 2026-11-16 that full posting texts go to the LLM.
+
+**Cost.** ~3 000 input tokens a vacancy on luna, ~$0.0004; the first run over the 1 082 open vacancies with
+a done extract ~$0.41, then cents a day, all under the daily cap.

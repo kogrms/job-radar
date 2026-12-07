@@ -42,7 +42,7 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1�
 | Vacancy store | One row per canonical id (`source`, `org`, `job_id`), idempotent upsert, event log, `dedup_key` across sources | Postgres, SQLAlchemy 2 async, Alembic | W1 |
 | Extraction | Text → typed fields (location quote, workplace type, countries, salary, stack). Validated, one retry, invalid rate tracked | Pydantic, LLM structured output | W1 |
 | Eligibility classifier | "Can the owner take this from Serbia with a Russian passport?" → yes / no / unknown. Unknown goes to the human | LLM + rules; benchmark of 191 hand-labeled wordings | W2 |
-| Scoring | Fit against the CV. Cheap local model filters first, strong model scores the rest | Ollama (Qwen 7–8B) + API model | W3 (moved from W2, see decisions 2026-11-16), cascade W4 |
+| Scoring | Fit against the owner's profile (target roles, core stack, not-a-fit list): `fit` step after extract, high / low / unclear with a quote. Shadow first: shown in Why after a decision, compared with the owner's taps (`report fit`), filters nothing until measured | API model (luna); local model cascade W4 | W3 (shadow since 2026-12-07) |
 | Workflow state | Each step's status, result and error stored separately; steps idempotent; resumes after `kill -9` | Postgres (`step_runs`, state-based reconcile, leases with fenced commits) + arq cron | W2 |
 | Telegram notifications | One message per shown vacancy, buttons apply / skip / why; every decision becomes a label; 30% of `no` decisions shown unfiltered | Outbox table + sender cron (at-most-once), own httpx client, bot process in its own container | W2 |
 | RAG | Chunks of `cv.md`, `log.md`, past application folders; hybrid search + reranking; recall@k | pgvector + Postgres FTS | W3 |

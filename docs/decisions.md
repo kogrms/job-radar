@@ -729,3 +729,23 @@ not separate them: the owner applied to a Java/Go staff role and skipped a Pytho
 
 **Cost.** ~3 000 input tokens a vacancy on luna, ~$0.0004; the first run over the 1 082 open vacancies with
 a done extract ~$0.41, then cents a day, all under the daily cap.
+
+## 2026-12-08 — At most 3 drains at once
+
+**Context.** The first `fit` run on 2026-12-07 logged 98 transient LLM errors (94 connection errors, 3 client
+timeouts, one 504); every affected run succeeded on retry. The cause was the host, not the provider: the Mac
+went to clamshell sleep at 18:41 UTC and from then on only woke for a few seconds every ~5 minutes, so the
+Docker VM and the worker froze for 9–16 minutes at a time (gaps in the worker log, `pmset -g log`).
+Requests in flight across a freeze died; leases ran out, so other drains reclaimed those runs (`lost`); and
+after each wake-up up to 10 drains ran at once (arq allows 10 jobs), so most errors land at 6–10 calls in
+flight (97 in 1 091) and almost none at 1–5 (1 in 319). A normal drain of 10 steps takes 12–16 s, well
+under the 1-minute cron, so drains do not overlap while the host is awake.
+
+**Decision.** `DRAIN_CONCURRENCY` (default 3) caps the drains running at once in the worker; a tick that
+finds every slot busy returns `{"busy": 1}` at once. It does not stop the host from sleeping; it bounds the
+burst after a wake-up, so fewer runs are lost and re-billed. An in-process semaphore is enough: there is
+one worker process. Keeping the Mac awake while the pipeline has work (lid open on power, or `caffeinate`)
+is the owner's choice and outside the code.
+
+**Cost.** None while the host is awake (one drain at a time is the norm); a burst after a wake-up drains
+over a few minutes instead of at once.

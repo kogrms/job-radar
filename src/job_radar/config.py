@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # before another drain reclaims it; recovery after kill -9 is ~1 lease + 1 drain interval.
     step_lease_seconds: int = 60
     drain_batch_size: int = 10
+    # Drains running at once. A drain outlives the 1-minute cron only when the host froze (sleep); after a
+    # wake-up arq would start up to 10 at once (decisions.md 2026-12-08).
+    drain_concurrency: int = 3
     step_attempt_cap: int = 5
     step_hard_timeout_seconds: float = 300
     step_backoff_base_seconds: float = 30

@@ -1,5 +1,6 @@
 """arq worker: polls job boards, runs the step pipeline, and sends notifications."""
 
+import asyncio
 import logging
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -97,7 +98,11 @@ async def reconcile_steps(ctx: dict[str, Any]) -> dict[str, int]:
 async def drain_steps(ctx: dict[str, Any]) -> dict[str, int]:
     """Claim and execute a batch of step runs. Retries belong to the engine, never to arq (max_tries=1)."""
     engine: Engine = ctx["steps"]
-    return await engine.drain()
+    slots: asyncio.Semaphore = ctx["drain_slots"]
+    if slots.locked():  # all drain slots busy: skip this tick instead of piling up another drain
+        return {"busy": 1}
+    async with slots:
+        return await engine.drain()
 
 
 async def enqueue_notifications(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -142,6 +147,9 @@ async def startup(ctx: dict[str, Any]) -> None:
     if llm is None:
         log.warning("OPENAI_API_KEY is not set: LLM steps are off, the chain stops after the rules")
     ctx["llm"] = llm
+    if settings.drain_concurrency < 1:
+        raise ValueError("DRAIN_CONCURRENCY must be at least 1")
+    ctx["drain_slots"] = asyncio.Semaphore(settings.drain_concurrency)
     ctx["steps"] = Engine(
         ctx["sessionmaker"],
         build_chain(settings, llm),

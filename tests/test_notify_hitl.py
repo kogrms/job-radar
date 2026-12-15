@@ -897,3 +897,48 @@ def test_why_shows_the_shadow_fit_only_after_a_decision(db_url: str) -> None:
         assert "evil.com" not in after and chr(0x202E) not in after  # defanged like every shown field
 
     check(db_url, scenario)
+
+
+def test_why_shows_the_fit_recorded_at_enqueue_not_a_later_one(db_url: str) -> None:
+    """A row that recorded its fit (spec PR 18a) shows that verdict after a decision, even when a newer fit
+    run (an edited profile) says otherwise; before a decision it shows no fit at all."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        tg, clock = FakeTelegram(), FakeClock(DAY)
+        [vid] = await seed(db, [posting("1", "Belgrade")])
+        recorded = {"label": "high", "role": "frontend", "reason": "react role"}
+        recorded["evidence"] = "React " + HOSTILE
+        async with db.begin() as conn:
+            run = await conn.scalar(
+                text(
+                    "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                    " VALUES (:v, 'fit', 'h1', 'done', CAST(:r AS jsonb)) RETURNING id"
+                ),
+                {"v": vid, "r": json.dumps({"fit": "high", "role": "frontend"})},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                    " VALUES (:v, 'fit', 'h2', 'done', CAST(:r AS jsonb))"
+                ),
+                {"v": vid, "r": json.dumps({"fit": "low", "role": "other", "reason": "later verdict"})},
+            )
+            await conn.execute(
+                text(
+                    "UPDATE notifications SET fit_run_id = :r, fit_label = 'high',"
+                    " snapshot = CAST(:s AS jsonb)"
+                ),
+                {"r": run, "s": json.dumps({"fit": recorded})},
+            )
+        await sender(db, tg, clock).run_pass()
+        [s] = await sends(db)
+        bot = make_bot(tg, db, clock)
+        before = await why_answer(db, tg, bot, s, 1)
+        assert "Fit" not in before and "react role" not in before
+        await tap(bot, tg, press(2, callback_data("apply", s.id), s.message_id))
+        after = await why_answer(db, tg, bot, s, 3)
+        assert "Fit at enqueue: high as frontend: react role" in after
+        assert "later verdict" not in after and "shadow" not in after
+        assert chr(0x202E) not in after  # defanged like every shown field
+
+    check(db_url, scenario)

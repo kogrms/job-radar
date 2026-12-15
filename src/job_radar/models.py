@@ -37,6 +37,7 @@ LLM_CALL_OUTCOMES = (
 )
 LLM_CALL_ROLES = ("primary", "shadow")
 NOTIFICATION_KINDS = ("filtered", "sample", "summary")
+FIT_LABELS = ("high", "low", "unclear")
 NOTIFICATION_STATUSES = ("queued", "sending", "sent", "unknown", "failed", "cancelled_closed")
 SEND_STATUSES = ("sending", "delivered", "rejected", "unknown")
 DECISION_ACTIONS = ("apply", "skip", "reason", "why")
@@ -225,6 +226,8 @@ class Notification(Base):
             "kind != 'sample' OR (decision = 'no' AND sample_draw < sample_p)", name="sample_is_drawn_no"
         ),
         CheckConstraint("kind != 'filtered' OR decision IN ('yes', 'unclear')", name="filtered_is_shown"),
+        CheckConstraint(f"fit_label IN {FIT_LABELS!r}", name="fit_label_known"),
+        CheckConstraint("(fit_label IS NULL) = (fit_run_id IS NULL)", name="fit_fields"),
         UniqueConstraint("vacancy_id"),
         Index(
             "uq_notifications_summary_date",
@@ -250,6 +253,11 @@ class Notification(Base):
     sample_p: Mapped[float | None] = mapped_column(Float)
     sample_salt: Mapped[str | None] = mapped_column(String(32))
     sample_draw: Mapped[float | None] = mapped_column(Float)
+    # The fit at enqueue (docs/specs/week-3.md, PR 18a): the done `fit` run of the vacancy's current fit
+    # input, if there was one; its verdict is also in the snapshot. NULL when the chain has no fit step or
+    # the run was not done yet.
+    fit_run_id: Mapped[int | None] = mapped_column(ForeignKey("step_runs.id"))
+    fit_label: Mapped[str | None] = mapped_column(String(16))
     enqueued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
     # The send this row is (or was last) bound to. Outcome writes are fenced on it. No FK: the two tables

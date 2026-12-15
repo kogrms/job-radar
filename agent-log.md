@@ -28,6 +28,7 @@ the review) are not escapes.
 | 2026-12-14 | spec week 3 (draft 1, fit gate) | Sonnet 5.5 | 14 | 8 design bugs | 1 | 5 | 0 | — |
 | 2026-12-14 | spec week 3 (draft 2, fit gate) | Sonnet 5.5 | 7 new + 6 partial closes | 4 (B1–B4) | 1 | 2 | 0 | — |
 | 2026-12-14 | spec week 3 (draft 3, fit gate) | Sonnet 5.5 | 4 | 0 | 1 | 3 | 0 | — |
+| 2026-12-14 | 18a record the fit at enqueue | Sonnet 5.5 | 4 | 0 | 3 | 1 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -759,3 +760,20 @@ draft 4:
 | M2 | The spec said a profile-edit release queues behind fresh vacancies; the sender orders by `first_seen_at` ascending, so it goes first | **Real** (a false claim in the spec) | Text corrected; sender unchanged |
 | M3 | A sampled `no` with fit `low` and draw < 0.10 would cost `desired_inputs` every pass forever | Design (cost) | Shortcut also skips eligibility `no` with fit `low`; tested |
 | M4 | A stale `low` run before its re-run exists is skipped for one pass | NIT | Accepted in the text |
+
+## 2026-12-14 — PR 18a review (record the fit at enqueue; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Verdict: nothing blocking. The reviewer ran the CI steps, migrated up/down/up on `job_radar_test` with a live row
+in place, ran `alembic check`, and tried mutants in a temp copy. No behaviour change found; no path writes a fit
+run without a valid label. The implementer's four mutants were confirmed caught.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| T1 | The label guard in `current_fit` (a malformed done run counts as no fit, so it cannot fail the whole pass on `fit_fields`) is untested: `return run` survives | Test gap | Test with a done fit run labelled `great`; the mutant now fails |
+| T2 | The FK on `fit_run_id` is untested: dropping it from the migration survives | Test gap | The schema test also sets `fit_run_id = -1`; the mutant now fails |
+| T3 | "Fit step in the chain but no fit input" (extract not done) is never exercised | Test gap | `FakeFitStep(no_input=...)`; covered in the same new test |
+| N1 | The Why query still runs the latest-fit subquery for rows that use the recorded fit | NIT | Left: harmless, and 18b rewrites that query |
+
+Mutation check after the fixes, temp copy, baseline first: six mutants (any fit run instead of the current
+input's; no label guard; no FK; Why ignores the recorded fit; snapshot without fit; no `fit_fields`) all fail a
+test. Full suite: 726 passed.

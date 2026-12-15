@@ -5,7 +5,9 @@ counted by cause, the daily summary."""
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from job_radar.config import Settings
@@ -21,7 +23,14 @@ from job_radar.steps.engine import Engine
 from job_radar.steps.extract_step import in_shadow_sample
 from job_radar.worker import enqueue_notifications as enqueue_cron
 from job_radar.worker import notifications_off_reason, send_notifications
-from tests.notify_fakes import FakeClock, FakeDecisionStep, FakeRulesStep, FakeTelegram, decision_by_prefix
+from tests.notify_fakes import (
+    FakeClock,
+    FakeDecisionStep,
+    FakeFitStep,
+    FakeRulesStep,
+    FakeTelegram,
+    decision_by_prefix,
+)
 from tests.test_notify_sender import CHAT, DAY, SINCE, check, sender, statuses
 from tests.test_steps_engine import T0, fetch, make_steps, posting
 
@@ -141,6 +150,136 @@ def test_a_stale_shown_decision_is_not_enqueued(db_url: str) -> None:
         await settle(steps)
         await enqueue(db, steps)
         assert await rows_of(db, vid) == []  # unsampled `no`
+
+    check(db_url, scenario)
+
+
+# The fit at enqueue (docs/specs/week-3.md, PR 18a): recorded, not used.
+
+
+async def fit_runs(db: AsyncEngine, vacancy_id: int) -> list[Any]:
+    async with db.connect() as conn:
+        return list(
+            (
+                await conn.execute(
+                    text("SELECT * FROM step_runs WHERE vacancy_id = :v AND step = 'fit' ORDER BY id"),
+                    {"v": vacancy_id},
+                )
+            ).all()
+        )
+
+
+def test_the_fit_at_enqueue_is_recorded_and_changes_nothing_sent(db_url: str) -> None:
+    sampled_no = SAMPLED[0]
+    others = [i for i in range(1, 10) if i != sampled_no]
+    pick = {
+        others[0]: "yes a fit:high",
+        others[1]: "yes b",  # low
+        others[2]: "Remote fit:unclear",
+        sampled_no: "no c",  # low, in the eligibility sample
+    }
+
+    async def scenario(db: AsyncEngine) -> None:
+        steps = make_steps(db, [*chain(), FakeFitStep()])
+        await fetch(db, T0, locations(max(pick), pick, default="no z"))
+        await settle(steps)
+        await enqueue(db, steps)
+        got = {r.vacancy_id: r for r in await rows(db)}
+        # The policy is today's: every kind follows the decision alone, `low` included.
+        assert {v: (r.kind, r.fit_label) for v, r in got.items()} == {
+            others[0]: ("filtered", "high"),
+            others[1]: ("filtered", "low"),
+            others[2]: ("filtered", "unclear"),
+            sampled_no: ("sample", "low"),
+        }
+        for vid, row in got.items():
+            [run] = await fit_runs(db, vid)
+            assert row.fit_run_id == run.id
+            assert row.snapshot["fit"] == {
+                "label": run.result["fit"],
+                "role": run.result["role"],
+                "reason": run.result["reason"],
+                "evidence": run.result["evidence"],
+                "profile_sha": run.result["profile_sha"],
+                "prompt_version": run.prompt_version,
+                "input_hash": run.input_hash,
+            }
+
+    check(db_url, scenario)
+
+
+def test_a_stale_failed_or_absent_fit_is_not_recorded(db_url: str) -> None:
+    stale, failed = UNSAMPLED[0], UNSAMPLED[1]
+    pick = {stale: "yes a fit:high", failed: "yes b fit:high"}
+
+    async def scenario(db: AsyncEngine) -> None:
+        fit = FakeFitStep(fail_on=frozenset({pick[failed]}))
+        steps = make_steps(db, [*chain(), fit])
+        await fetch(db, T0, locations(max(pick), pick))
+        await settle(steps)
+        fit.profile = "p2"  # an edited profile: the done run judged the old one
+        await steps.reconcile()
+        await enqueue(db, steps)
+        got = {r.vacancy_id: r for r in await rows(db)}
+        assert [r.status for r in await fit_runs(db, stale)] == ["done", "pending"]
+        assert [r.status for r in await fit_runs(db, failed)] == ["failed", "pending"]
+        for vid in (stale, failed):
+            assert (got[vid].kind, got[vid].fit_run_id, got[vid].fit_label) == ("filtered", None, None)
+            assert "fit" not in got[vid].snapshot
+
+    check(db_url, scenario)
+
+
+def test_a_fit_without_input_or_with_a_malformed_label_is_not_recorded(db_url: str) -> None:
+    """No input: in the real chain, `extract` is not done. A malformed label would fail the whole pass on
+    the schema's constraints, so it counts as no fit and the vacancy is still enqueued."""
+    no_input, malformed = UNSAMPLED[0], UNSAMPLED[1]
+    pick = {no_input: "yes a", malformed: "yes b"}
+
+    def judge(location: str) -> str:
+        return "great" if location == pick[malformed] else "high"
+
+    async def scenario(db: AsyncEngine) -> None:
+        steps = make_steps(db, [*chain(), FakeFitStep(judge, no_input=frozenset({pick[no_input]}))])
+        await fetch(db, T0, locations(max(pick), pick))
+        await settle(steps)
+        assert await fit_runs(db, no_input) == []
+        [bad] = await fit_runs(db, malformed)
+        assert (bad.status, bad.result["fit"]) == ("done", "great")
+        await enqueue(db, steps)
+        got = {r.vacancy_id: r for r in await rows(db)}
+        for vid in (no_input, malformed):
+            assert (got[vid].kind, got[vid].fit_run_id, got[vid].fit_label) == ("filtered", None, None)
+            assert "fit" not in got[vid].snapshot
+
+    check(db_url, scenario)
+
+
+def test_without_a_fit_step_nothing_is_recorded(db_url: str) -> None:
+    vid = UNSAMPLED[0]
+
+    async def scenario(db: AsyncEngine) -> None:
+        steps = make_steps(db, chain())
+        await fetch(db, T0, locations(vid, {vid: "yes a fit:high"}))
+        await settle(steps)
+        await enqueue(db, steps)
+        [row] = await rows_of(db, vid)
+        assert (row.fit_run_id, row.fit_label) == (None, None) and "fit" not in row.snapshot
+
+    check(db_url, scenario)
+
+
+def test_the_schema_keeps_the_fit_label_and_run_together(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        steps = make_steps(db, [*chain(), FakeFitStep()])
+        await fetch(db, T0, locations(1, {1: "yes a"}))
+        await settle(steps)
+        await enqueue(db, steps)
+        assignments = ("fit_label = NULL", "fit_run_id = NULL", "fit_label = 'great'", "fit_run_id = -1")
+        for assignment in assignments:
+            with pytest.raises(IntegrityError):
+                async with db.begin() as conn:
+                    await conn.execute(text(f"UPDATE notifications SET {assignment}"))
 
     check(db_url, scenario)
 

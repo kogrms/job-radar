@@ -25,6 +25,10 @@ the review) are not escapes.
 | 2026-12-07 | 10a buttons, events, edits | Sonnet 5.5 | 7 | 1 | 4 | 2 | 0 | 0 known |
 | 2026-12-07 | 10b recall report | Sonnet 5.5 | 5 | 1 | 3 | 1 | 0 | 0 known |
 | 2026-11-16 | spec week 2 (draft 1) | Sonnet 5.5 | 12 groups, ~40 items | 2 design bugs (outbox cursor loses events; arq redelivery makes kill -9 recovery 10 min) | — | 5 gaps, 2 contradictions, scope, security | 0 | — |
+| 2026-12-14 | spec week 3 (draft 1, fit gate) | Sonnet 5.5 | 14 | 8 design bugs | 1 | 5 | 0 | — |
+| 2026-12-14 | spec week 3 (draft 2, fit gate) | Sonnet 5.5 | 7 new + 6 partial closes | 4 (B1–B4) | 1 | 2 | 0 | — |
+| 2026-12-14 | spec week 3 (draft 3, fit gate) | Sonnet 5.5 | 4 | 0 | 1 | 3 | 0 | — |
+| 2026-12-14 | 18a record the fit at enqueue | Sonnet 5.5 | 4 | 0 | 3 | 1 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -702,3 +706,74 @@ they looked.
 Lesson: a simulation threshold taken from a spec ("covers in >= 93%") checks that an interval is not absurd,
 not that it is right; for a conservative interval the spec's number leaves room for a wrong one. The
 numbers that pin an interval are exact reference values.
+
+## 2026-12-14 — week-3 spec review, draft 1 (fit gate; reviewer: Claude Sonnet 5.5, pr-reviewer spec-review mode)
+
+The draft was written by the implementing session in one pass, after the owner asked for the filter. The
+reviewer read the spec with the code (enqueue, recall, hitl, render, chain, the fit report). The implementer
+checked the load-bearing claims against the code before accepting them: recall builds counts for two kinds
+only and takes `ps` over all rows; `read_profile` returns None for a missing or empty file; `UNDECIDED_CAUSES`
+is a closed dict. All 14 findings are closed in draft 2:
+
+| # | Finding | Verdict | Draft 2 |
+|---|---|---|---|
+| 1 | Every sampled eligibility `no` so far was fit `low`, so the gate would empty the eligibility sample and recall would stop | **Real** | Volume measured (~8 a week fit among `no`); window starts at `fit_gate_since`; SAMPLE_P left to the owner |
+| 2 | `report recall` raises KeyError on a third kind; `ps` would mix NULL and 0.30 | **Real** | All rows keep `sample_*`; recall counts `fit_sample` apart |
+| 3 | Fit causes would count unsampled `no` vacancies, which never need fit | **Real** | Fit consulted only for shown candidates; causes in Python |
+| 4 | A missing profile silently turns the gate off and sends unfiltered | **Real** | `FIT_GATE` default on; no fit step holds with `no_fit_step` |
+| 5 | Extract failures had no cause; the held clock was undefined; the summary would KeyError on new causes | **Real** | `extract_failed`; clock = eligibility `finished_at`; render keys and hints |
+| 6 | A profile edit re-judges everything: quiet bot, then an unmarked backlog release | **Real** | Documented; released rows marked `backlog` |
+| 7 | Constraints could not tie kind to fit label; NULL fit did not mean "before the gate" | Design | `fit_label` column, two constraints, `fit_gate_since` |
+| 8 | Downgrade with `fit_sample` rows undefined | **Real** | Downgrade raises |
+| 9 | Bare k/p estimate from ~30 samples; no decision rule; mixed profiles | Design | Garwood and k = 0 bound reused; refuse mixed p or profile; rule: any sampled-low apply is a profile miss |
+| 10 | Why after a decision would mislabel `fit_sample` and show the latest fit, not the enqueued one | Design | Snapshot fit; per-kind mark; byte-identical blind text tested |
+| 11 | Unsampled fit-low candidates would cost `desired_inputs` every pass, forever | **Real** | Settled by the latest row alone, as for `no`; call count tested |
+| 12 | `kind` column width; `NOTIFICATION_KINDS` single source | NIT | Listed |
+| 13 | One PR too big; no rollback without downgrade; the ~50-negatives override unrecorded | Design | Split into 18a (record) and 18b (gate, behind `FIT_GATE`); override goes to decisions.md |
+| 14 | Verify list missed recall, Why, summary, profile change, downgrade, parity | Test gap | Added |
+
+## 2026-12-14 — week-3 spec review, round 2 (draft 2; same reviewer setup)
+
+Of draft 1's 14 findings, 8 were closed, 5 in part, and 1 wrongly (#7). Draft 2's own fixes added 3 blocking
+problems. The lesson: a constraint keyed on "fit recorded" instead of "row gated" contradicted the PR split
+that the same draft introduced. Draft 3:
+
+| # | Finding | Verdict | Draft 3 |
+|---|---|---|---|
+| B1 | `gated_shown_is_not_low` and the `fit_sample_*` rule reject 18a rows and `FIT_GATE=false` rows, so the 18b migration fails on live data | **Real** | Stored `gated` column; constraints apply to gated rows only; migration test over populated 18a rows |
+| B2 | The shortcut keyed on the latest *done* fit run hides a pending or failed re-run after a profile edit | **Real** | Latest non-skipped run, as `_UNDECIDED_SQL` does; stale-plus-pending and stale-plus-failed tests |
+| B3 | The backlog rule for a profile-edit release cannot be computed from stored data; backlog is only an ordering | **Real** | Rule dropped; release unmarked; `backlog` keeps its meaning |
+| B4 | `fit_gate_since` misclassifies rows when the gate is switched off and on | **Real** | `fit_gate_since` dropped; per-row `gated`; recall refuses mixed windows |
+| B5 | Offering SAMPLE_P = 1.0 crashes `estimate` (p must be in (0, 1)) | Real | Options are now 0.30 and 0.50 |
+| B6 | Refusing mixed `profile_sha` would make the gate report rarely usable | Design | Grouped by profile sha, pooled with a warning |
+| B7 | recall's undecided line, its not-sent line, the `no_fit_step` hint, the Why query, the premature "recorded" wording, no CHECK on `fit_label` | Gaps | All six fixed in the text |
+
+## 2026-12-14 — week-3 spec review, round 3 (draft 3; same reviewer setup)
+
+Verdict: nothing blocking; B1–B7 confirmed closed. The reviewer walked all four writers of `notifications`
+(18a pass, gated pass, `FIT_GATE=false` pass, pre-18a rows) against every constraint. Four text fixes in
+draft 4:
+
+| # | Finding | Verdict | Draft 4 |
+|---|---|---|---|
+| M1 | `report recall` takes a day, not a timestamp, so the hint "first gated row's enqueued_at" gives a refused window; the pre-gate window cannot be cut | Design | `--until`; the refusal names a day that works, and a test runs it |
+| M2 | The spec said a profile-edit release queues behind fresh vacancies; the sender orders by `first_seen_at` ascending, so it goes first | **Real** (a false claim in the spec) | Text corrected; sender unchanged |
+| M3 | A sampled `no` with fit `low` and draw < 0.10 would cost `desired_inputs` every pass forever | Design (cost) | Shortcut also skips eligibility `no` with fit `low`; tested |
+| M4 | A stale `low` run before its re-run exists is skipped for one pass | NIT | Accepted in the text |
+
+## 2026-12-14 — PR 18a review (record the fit at enqueue; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Verdict: nothing blocking. The reviewer ran the CI steps, migrated up/down/up on `job_radar_test` with a live row
+in place, ran `alembic check`, and tried mutants in a temp copy. No behaviour change found; no path writes a fit
+run without a valid label. The implementer's four mutants were confirmed caught.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| T1 | The label guard in `current_fit` (a malformed done run counts as no fit, so it cannot fail the whole pass on `fit_fields`) is untested: `return run` survives | Test gap | Test with a done fit run labelled `great`; the mutant now fails |
+| T2 | The FK on `fit_run_id` is untested: dropping it from the migration survives | Test gap | The schema test also sets `fit_run_id = -1`; the mutant now fails |
+| T3 | "Fit step in the chain but no fit input" (extract not done) is never exercised | Test gap | `FakeFitStep(no_input=...)`; covered in the same new test |
+| N1 | The Why query still runs the latest-fit subquery for rows that use the recorded fit | NIT | Left: harmless, and 18b rewrites that query |
+
+Mutation check after the fixes, temp copy, baseline first: six mutants (any fit run instead of the current
+input's; no label guard; no FK; Why ignores the recorded fit; snapshot without fit; no `fit_fields`) all fail a
+test. Full suite: 726 passed.

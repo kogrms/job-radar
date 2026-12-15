@@ -244,3 +244,54 @@ class FakeRulesStep:
         return StepOutcome(
             result={"label": "unclear", "rule": "fake", "evidence": None}, prompt_version="r-fake"
         )
+
+
+def fit_by_location(location: str) -> str:
+    """`... fit:high` → high, `... fit:unclear` → unclear, anything else → low."""
+    tail = location.rsplit(" ", 1)[-1]
+    return tail.removeprefix("fit:") if tail in ("fit:high", "fit:unclear") else "low"
+
+
+class FakeFitStep:
+    """Stands in for `fit` (after the decision; the real chain has `extract` between them): the label comes
+    from `judge(location_raw)`, and locations in `fail_on` fail permanently. Locations in `no_input` get no
+    input, like a vacancy whose `extract` is not done. Editing `profile` changes the input, like an edited
+    profile file."""
+
+    name = "fit"
+    version = "t1"
+    cost_estimate_usd = 0.0
+
+    def __init__(
+        self,
+        judge: Callable[[str], str] = fit_by_location,
+        *,
+        fail_on: frozenset[str] = frozenset(),
+        no_input: frozenset[str] = frozenset(),
+    ) -> None:
+        self.judge = judge
+        self.fail_on = fail_on
+        self.no_input = no_input
+        self.profile = "p1"
+
+    def build_input(self, vacancy: Vacancy, upstream: StepRun | None) -> StepInput | None:
+        if upstream is None or upstream.result is None or vacancy.location_raw in self.no_input:
+            return None
+        payload = {"location_raw": vacancy.location_raw, "profile_sha": self.profile}
+        return StepInput(payload=payload, hash=input_hash(self.name, self.version, payload))
+
+    async def run(self, payload: dict[str, Any], ctx: RunContext) -> StepOutcome:
+        if payload["location_raw"] in self.fail_on:
+            raise PermanentStepError("induced failure")
+        label = self.judge(payload["location_raw"])
+        return StepOutcome(
+            result={
+                "fit": label,
+                "role": "frontend",
+                "reason": f"fake {label}",
+                "evidence": payload["location_raw"],
+                "profile_sha": payload["profile_sha"],
+                "model": "fake",
+            },
+            prompt_version="fit-fake-v1",
+        )

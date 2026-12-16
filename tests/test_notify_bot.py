@@ -734,6 +734,10 @@ def test_compose_bot_service_gets_only_what_it_needs() -> None:
         "LLM_DAILY_CAP_USD",
     }
     assert set(bot["depends_on"]) == {"db"}
+    # A Docker restart (the Mac sleeping, a Docker Desktop update) must bring back every app service.
+    assert {name: services[name].get("restart") for name in ("api", "worker", "bot")} == dict.fromkeys(
+        ("api", "worker", "bot"), "unless-stopped"
+    )
     with_openai = [name for name, s in services.items() if "OPENAI_API_KEY" in (s.get("environment") or {})]
     with_token = [
         name for name, s in services.items() if "TELEGRAM_BOT_TOKEN" in (s.get("environment") or {})

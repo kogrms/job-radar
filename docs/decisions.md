@@ -574,6 +574,11 @@ docs/specs/week-2.md, PR 9, "The bot process" (the split is noted there).
   a restart, a confirmed one does not.
 - **No restart policy** on `bot`, as on `worker`: a stopped bot (another poller, a wrong token) stays stopped
   with its reason in `docker compose logs bot` instead of restarting into the same error.
+  **Reversed 2026-12-16:** `bot` restarts unless stopped, like `api` and `worker` (which got the policy on
+  2026-12-07). A Docker restart on 2026-12-11 stopped the bot with exit 0 and it stayed down five days while
+  the worker kept sending messages whose buttons did nothing; nothing reported it. A silent stop costs more
+  than a restart loop: a config error now shows as "Restarting" in `docker compose ps`, with the same
+  reason in the logs, and the 409 grace of 2 minutes keeps a second poller's loop slow.
 
 **Two test-harness fixes on the way.** `migrations/env.py` keeps existing loggers enabled: the test session
 migrates in-process, and alembic's `fileConfig` default silenced every logger imported before it — the

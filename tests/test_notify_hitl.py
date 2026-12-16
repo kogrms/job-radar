@@ -6,6 +6,7 @@ not modified" for an identical edit, "message to edit not found" for a missing o
 
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from job_radar.notify.hitl import (
     edit_text,
     keyboard,
     parse_callback,
+    why_text,
 )
 from job_radar.notify.render import COMPANY_CHARS, LOCATION_CHARS, TEXT_CHARS, TITLE_CHARS
 from job_radar.notify.sender import HOURLY_CAP, ClaimedEdit
@@ -942,3 +944,41 @@ def test_why_shows_the_fit_recorded_at_enqueue_not_a_later_one(db_url: str) -> N
         assert chr(0x202E) not in after  # defanged like every shown field
 
     check(db_url, scenario)
+
+
+def gated_row(kind: str, decision: str, fit: str, **extra: Any) -> SimpleNamespace:
+    """A notification as the Why query returns it, written by the fit gate (spec PR 18b)."""
+    fields: dict[str, Any] = {
+        "kind": kind,
+        "decision": decision,
+        "snapshot": {"llm": {"label": decision}, "rules": {}, "fit": {"label": fit, "role": "frontend"}},
+        "sample_p": 0.3,
+        "fit_run_id": 7,
+        "gated": True,
+        "fit_sample_p": 0.1,
+        "fit": None,
+        "source": "greenhouse",
+        "first_seen_at": DAY,
+        "location_raw": "Remote",
+    }
+    return SimpleNamespace(**{**fields, **extra})
+
+
+def test_why_is_byte_identical_before_a_decision_and_names_each_kind_after() -> None:
+    """The fit sample is blind: before the owner's first decision nothing tells it from a filtered row."""
+    rows = {
+        "filtered": gated_row("filtered", "yes", "high"),
+        "sample": gated_row("sample", "no", "high"),
+        "fit_sample": gated_row("fit_sample", "yes", "low"),
+    }
+    before = {kind: why_text(row, None) for kind, row in rows.items()}
+    assert len(set(before.values())) == 1
+    after = {kind: why_text(row, Label("skip", None, "skip")) for kind, row in rows.items()}
+    assert "shown by: filter\n" in after["filtered"]
+    assert "shown by: sample of location-rejected vacancies that fit (p = 0.30)" in after["sample"]
+    assert "shown by: sample of fit-low vacancies (p = 0.10)" in after["fit_sample"]
+    assert "Fit at enqueue: low as frontend" in after["fit_sample"]
+    not_gated = gated_row("sample", "no", "low", gated=False, fit_sample_p=None)
+    assert "shown by: unfiltered sample of rejected vacancies (p = 0.30)" in why_text(
+        not_gated, Label("skip", None, "skip")
+    )

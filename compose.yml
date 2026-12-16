@@ -89,6 +89,7 @@ services:
       BOARDS_FILE: /config/boards.yml
       PROFILE_FILE: /config/profile.md
       FIT_MODEL: ${FIT_MODEL:-}
+      FIT_GATE: ${FIT_GATE:-true}
     volumes:
       # Only the board list and the profile, read-only. The rest of the private dir never enters a container.
       - ${BOARDS_FILE_HOST:-./examples/boards.yml}:/config/boards.yml:ro

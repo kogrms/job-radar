@@ -158,10 +158,12 @@ async def record_tap(
         await session.execute(
             text(
                 "SELECT s.id, s.status, s.chat_id, s.message_id, s.text, n.id AS notification_id, n.kind,"
-                " n.decision, n.snapshot, n.sample_p, n.fit_run_id, v.closed_at, v.location_raw,"
-                " v.first_seen_at, b.source,"
-                " (SELECT f.result FROM step_runs f WHERE f.vacancy_id = v.id AND f.step = 'fit'"
-                "  AND f.status = 'done' ORDER BY f.id DESC LIMIT 1) AS fit"
+                " n.decision, n.snapshot, n.sample_p, n.fit_run_id, n.gated, n.fit_sample_p, v.closed_at,"
+                " v.location_raw, v.first_seen_at, b.source,"
+                # The latest fit run only for rows that did not record theirs (before PR 18a).
+                " CASE WHEN n.fit_run_id IS NULL THEN (SELECT f.result FROM step_runs f"
+                "  WHERE f.vacancy_id = v.id AND f.step = 'fit' AND f.status = 'done'"
+                "  ORDER BY f.id DESC LIMIT 1) END AS fit"
                 " FROM notification_sends s JOIN notifications n ON n.id = s.notification_id"
                 " LEFT JOIN vacancies v ON v.id = n.vacancy_id LEFT JOIN boards b ON b.id = v.board_id"
                 " WHERE s.id = :s FOR UPDATE OF n"
@@ -266,11 +268,7 @@ def why_text(row: Any, label: Label | None) -> str:
     def quote(value: object) -> str:
         return defang(str(value), 300) if value else "-"
 
-    shown = (
-        f"unfiltered sample of rejected vacancies (p = {row.sample_p:.2f})"
-        if row.kind == "sample"
-        else "filter"
-    )
+    shown = _shown_by(row)
     lines = [
         f"Your decision: {label.decision}"
         + (f" ({label.reason})" if label.reason else "")
@@ -287,6 +285,17 @@ def why_text(row: Any, label: Label | None) -> str:
         *facts,
     ]
     return "\n".join(lines)[:MESSAGE_CHARS]
+
+
+def _shown_by(row: Any) -> str:
+    """Which part of the policy sent the row: shown only after a decision, so a sample stays blind."""
+    if row.kind == "fit_sample":
+        return f"sample of fit-low vacancies (p = {row.fit_sample_p:.2f})"
+    if row.kind == "sample" and row.gated:
+        return f"sample of location-rejected vacancies that fit (p = {row.sample_p:.2f})"
+    if row.kind == "sample":
+        return f"unfiltered sample of rejected vacancies (p = {row.sample_p:.2f})"
+    return "filter"
 
 
 def _fit_lines(row: Any, quote: Callable[[object], str]) -> list[str]:

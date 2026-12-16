@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from job_radar.config import Settings
 from job_radar.db import make_sessionmaker
 from job_radar.notify.enqueue import (
+    FIT_CAUSES,
     SAMPLE_P,
     EnqueueResult,
     enqueue_notifications,
@@ -51,10 +52,16 @@ async def settle(steps: Engine) -> None:
 
 
 async def enqueue(
-    db: AsyncEngine, steps: Engine, *, since: datetime = SINCE, now: datetime | None = None
+    db: AsyncEngine,
+    steps: Engine,
+    *,
+    since: datetime = SINCE,
+    now: datetime | None = None,
+    fit_gate: bool = False,
 ) -> EnqueueResult:
+    """One pass; gate off unless asked: most tests here pin the eligibility policy, which the gate keeps."""
     return await enqueue_notifications(
-        make_sessionmaker(db), steps, since=since, now=now or datetime.now(UTC)
+        make_sessionmaker(db), steps, since=since, now=now or datetime.now(UTC), fit_gate=fit_gate
     )
 
 
@@ -410,7 +417,10 @@ def test_vacancies_without_a_decision_are_counted_by_cause_not_enqueued(db_url: 
         await fetch(db, datetime.now(UTC), [posting("10", "yes fresh")], complete=False)  # too new to count
 
         result = await enqueue(db, steps)
-        assert result.undecided == {"llm_failed": 1, "held_pending": 1, "absent": 1, "rules_failed": 1}
+        assert result.undecided == {
+            **{"llm_failed": 1, "held_pending": 1, "absent": 1, "rules_failed": 1},
+            **dict.fromkeys(FIT_CAUSES, 0),  # the gate is off here
+        }
         assert [r.vacancy_id for r in await rows(db) if r.kind != "summary"] == [1]
         assert result.summary_enqueued
         async with db.connect() as conn:

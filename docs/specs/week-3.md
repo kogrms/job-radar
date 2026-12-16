@@ -137,6 +137,11 @@ of the latest non-skipped run (`_UNDECIDED_SQL`):
   `fit_sample` insert.
 - A stale `low` run whose re-run has not been created yet (a profile edit before `reconcile_steps` runs) is
   skipped for that pass. This is accepted: the next pass sees the new run.
+- **Review fix (2026-12-15).** Among those runs, a run judged against the current profile sha comes first,
+  then the latest by id. A reverted profile makes an older run current again without creating a new one (the
+  input hash is unique); by id alone the abandoned profile's newer `low` would settle the vacancy for good.
+  Accepted gap: posting content that flaps back (A → B → A) with the same profile still picks B's run; such a
+  vacancy stays unsent until its next input change.
 - A test counts `desired_inputs` calls per pass, including a sampled `no` with fit `low` and draw < 0.10. Other tests cover a stale `low` run with a pending new run
   (counted `fit_held`) and with a failed one (counted `fit_failed`).
 

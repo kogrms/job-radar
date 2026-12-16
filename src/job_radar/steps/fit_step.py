@@ -1,8 +1,9 @@
-"""Step 4: fit against the owner's profile (week 3; shadow: stored and shown in Why, never used to filter).
+"""Step 4: fit against the owner's profile (week 3).
 
 Runs after `extract` and reads its fields (seniority, stack) beside the posting text. The profile and the
-prompt are part of the input hash, so editing either re-runs the step. Measured against the owner's taps
-(`job-radar report fit`) before it may filter anything.
+prompt are part of the input hash, so editing either re-runs the step. With `FIT_GATE` on (PR 18b) the
+enqueue sends only vacancies whose current fit is high or unclear, plus a blind sample of fit-low ones;
+`job-radar report fit` measures what that loses.
 """
 
 from typing import Any
@@ -45,6 +46,7 @@ class FitStep:
     ) -> None:
         self.llm = llm
         self.profile = profile
+        self.profile_sha = profile_sha(profile)  # the enqueue's shortcut prefers runs of this profile
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.max_output_tokens = max_output_tokens
@@ -61,7 +63,7 @@ class FitStep:
             "seniority": str(fields.get("seniority") or "unknown"),
             "stack": [str(s) for s in (fields.get("stack") or [])][:20],
             "text": mask_pii(vacancy.raw_text[:TEXT_CHARS]),
-            "profile_sha": profile_sha(self.profile),
+            "profile_sha": self.profile_sha,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "max_output_tokens": self.max_output_tokens,

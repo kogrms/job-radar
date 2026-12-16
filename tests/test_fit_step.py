@@ -1,6 +1,7 @@
 """The fit step (week 3, shadow): input and hash, the prompt's guards, the chain wiring, a run with a fake
 provider, the report against the owner's decisions, and Why showing it only after a decision."""
 
+import json
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,9 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from job_radar.config import Settings
 from job_radar.db import make_sessionmaker
 from job_radar.fit.prompt import PROMPT_SHA, PROMPT_VERSION, FitVerdict, evidence_check, profile_sha, render
-from job_radar.fit.report import build_fit_report, fit_lines
+from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
 from job_radar.llm.client import LLM
 from job_radar.llm.ledger import Ledger
+from job_radar.notify.recall import fn_bound_k0, garwood
 from job_radar.steps.base import RunContext
 from job_radar.steps.chain import STEP_NAMES, build_chain, llm_worst_case_per_vacancy_usd
 from job_radar.steps.fit_step import FitStep
@@ -223,3 +225,114 @@ def test_the_report_tables_fit_against_first_decisions(db_url: str) -> None:
         assert "Skipped although fit said high (your reasons): stack 1" in lines
 
     check(db_url, scenario)
+
+
+async def gate_as(db: AsyncEngine, nid: int, *, kind: str, label: str, sha: str, p: float = 0.1) -> None:
+    """Make notification `nid` a row the fit gate wrote (spec PR 18b), judged under profile `sha`."""
+    async with db.begin() as conn:
+        vid = await conn.scalar(text("SELECT vacancy_id FROM notifications WHERE id = :n"), {"n": nid})
+        run = await conn.scalar(
+            text(
+                "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                " VALUES (:v, 'fit', :h, 'done', CAST(:r AS jsonb)) RETURNING id"
+            ),
+            {"v": vid, "h": f"g{nid}", "r": json.dumps({"fit": label})},
+        )
+        await conn.execute(
+            text(
+                "UPDATE notifications SET kind = :k, gated = true, fit_run_id = :f, fit_label = :l,"
+                " fit_sample_p = :p, fit_sample_salt = 'fit-sample-v1', fit_sample_draw = 0.01,"
+                " snapshot = CAST(:s AS jsonb) WHERE id = :n"
+            ),
+            {
+                "k": kind,
+                "f": run,
+                "l": label,
+                "p": p,
+                "s": json.dumps({"fit": {"label": label, "profile_sha": sha}}),
+                "n": nid,
+            },
+        )
+
+
+def test_the_gate_section_has_one_line_per_profile_and_k0_gives_only_a_bound(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed(db, [posting(str(i), "Belgrade") for i in range(6)])
+        plan = [("sha-one", ("apply",)), ("sha-one", ("skip",)), ("sha-one", ()), ("sha-two", ("skip",))]
+        await gate_as(db, 6, kind="fit_sample", label="low", sha="sha-one")  # queued: not sent, not counted
+        for nid, (sha, taps) in enumerate(plan, 1):
+            await gate_as(db, nid, kind="fit_sample", label="low", sha=sha)
+            await outcome(db, nid, "sent", *taps)
+        await gate_as(db, 5, kind="filtered", label="high", sha="sha-two")  # gated, not a sample
+        await outcome(db, 5, "sent", "apply")
+        async with make_sessionmaker(db)() as session:
+            r = await build_fit_report(session, since=T0 - timedelta(days=1))
+        lines = fit_lines(r)
+        one = next(x for x in lines if x.startswith("  profile sha-one"))
+        two = next(x for x in lines if x.startswith("  profile sha-two"))
+        lo, hi = garwood(1)
+        assert one.startswith("  profile sha-one: answered 2, applied 1, unanswered 1;")
+        assert f"k = 1: lost applies ~10.0, 95% interval {lo / 0.1:.1f}-{hi / 0.1:.1f}" in one
+        assert "worst case (unanswered as apply): k = 2:" in one
+        assert two == (
+            f"  profile sha-two: answered 1, applied 0, unanswered 0; k = 0: lost applies <="
+            f" {fn_bound_k0(0.1):.1f} (one-sided 95%), no point estimate"
+        )
+        assert any("the profile changed inside the window" in x for x in lines)
+        assert any(x.startswith("  pooled: answered 3, applied 1, unanswered 1;") for x in lines)
+        assert any("k = 0 still allows up to 28 lost applies" in x for x in lines)
+        assert any(x.startswith("  Rule: any apply here is a profile miss.") for x in lines)
+        # Gated rows are not in the shadow table: it measures the population before the gate.
+        assert sum(r.table.values()) == 0
+
+    check(db_url, scenario)
+
+
+def test_a_window_with_two_fit_sample_rates_is_refused(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await seed(db, [posting(str(i), "Belgrade") for i in range(2)])
+        for nid, p in ((1, 0.1), (2, 0.2)):
+            await gate_as(db, nid, kind="fit_sample", label="low", sha="s", p=p)
+            await outcome(db, nid, "sent")
+        async with make_sessionmaker(db)() as session:
+            with pytest.raises(FitReportError, match="changed"):
+                await build_fit_report(session, since=T0 - timedelta(days=1))
+
+    check(db_url, scenario)
+
+
+def test_the_shadow_section_uses_the_fit_recorded_at_enqueue(db_url: str) -> None:
+    """A row from PR 18a on is judged by the fit it was enqueued with, not a later re-run."""
+
+    async def scenario(db: AsyncEngine) -> None:
+        [vid] = await seed(db, [posting("1", "Belgrade")])
+        await fit_run(db, vid, "high")
+        async with db.begin() as conn:
+            run = await conn.scalar(text("SELECT id FROM step_runs WHERE step = 'fit'"))
+            await conn.execute(
+                text("UPDATE notifications SET fit_run_id = :r, fit_label = 'high'"), {"r": run}
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                    " VALUES (:v, 'fit', 'later', 'done', '{\"fit\": \"low\"}')"
+                ),
+                {"v": vid},
+            )
+        await outcome(db, 1, "sent", "apply")
+        async with make_sessionmaker(db)() as session:
+            r = await build_fit_report(session, since=T0 - timedelta(days=1))
+        assert dict(r.table) == {("high", "apply"): 1}
+        assert fit_lines(r)[:2] == [
+            "Gate: blind sample of fit-low vacancies (fit_sample), sent since 2026-10-31 00:00 UTC",
+            "  none sent yet",
+        ]
+
+    check(db_url, scenario)
+
+
+def test_the_real_fit_step_exposes_its_profile_sha() -> None:
+    """The enqueue's shortcut reads it to prefer runs of the current profile (PR 18b review, finding 2)."""
+    step = make_step(FakeProvider())
+    assert step.profile_sha == profile_sha(PROFILE)
+    assert step.build_input(vacancy(), extract_run()).payload["profile_sha"] == step.profile_sha  # type: ignore[arg-type,union-attr]

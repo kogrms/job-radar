@@ -36,7 +36,7 @@ LLM_CALL_OUTCOMES = (
     "out_of_credits",  # the provider says the prepaid balance is empty: the budget gate pauses LLM steps
 )
 LLM_CALL_ROLES = ("primary", "shadow")
-NOTIFICATION_KINDS = ("filtered", "sample", "summary")
+NOTIFICATION_KINDS = ("filtered", "sample", "fit_sample", "summary")
 FIT_LABELS = ("high", "low", "unclear")
 NOTIFICATION_STATUSES = ("queued", "sending", "sent", "unknown", "failed", "cancelled_closed")
 SEND_STATUSES = ("sending", "delivered", "rejected", "unknown")
@@ -228,6 +228,25 @@ class Notification(Base):
         CheckConstraint("kind != 'filtered' OR decision IN ('yes', 'unclear')", name="filtered_is_shown"),
         CheckConstraint(f"fit_label IN {FIT_LABELS!r}", name="fit_label_known"),
         CheckConstraint("(fit_label IS NULL) = (fit_run_id IS NULL)", name="fit_fields"),
+        # The fit gate (docs/specs/week-3.md, PR 18b). A gated row was written by a pass with the gate on: it
+        # carries the fit it was gated on and its draw for the fit-low sample. Rows written before the gate or
+        # with FIT_GATE=false are not gated, whatever their fit label.
+        CheckConstraint(
+            "(gated AND fit_run_id IS NOT NULL AND fit_sample_p IS NOT NULL AND fit_sample_salt IS NOT NULL"
+            " AND fit_sample_draw IS NOT NULL)"
+            " OR (NOT gated AND fit_sample_p IS NULL AND fit_sample_salt IS NULL"
+            " AND fit_sample_draw IS NULL)",
+            name="gated_fields",
+        ),
+        CheckConstraint(
+            "kind != 'fit_sample' OR (gated AND decision IN ('yes', 'unclear') AND fit_label = 'low'"
+            " AND fit_sample_draw < fit_sample_p)",
+            name="fit_sample_is_gated_low",
+        ),
+        CheckConstraint(
+            "NOT gated OR kind NOT IN ('filtered', 'sample') OR fit_label != 'low'",
+            name="gated_shown_is_not_low",
+        ),
         UniqueConstraint("vacancy_id"),
         Index(
             "uq_notifications_summary_date",
@@ -258,6 +277,13 @@ class Notification(Base):
     # the run was not done yet.
     fit_run_id: Mapped[int | None] = mapped_column(ForeignKey("step_runs.id"))
     fit_label: Mapped[str | None] = mapped_column(String(16))
+    # Set by the pass that wrote the row: true when the fit gate decided it (spec PR 18b). Everything that
+    # differs between "with the gate" and "before or without it" reads this, never a timestamp.
+    gated: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # The blind sample of fit-low vacancies (draw < p), recorded on every gated row.
+    fit_sample_p: Mapped[float | None] = mapped_column(Float)
+    fit_sample_salt: Mapped[str | None] = mapped_column(String(32))
+    fit_sample_draw: Mapped[float | None] = mapped_column(Float)
     enqueued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
     # The send this row is (or was last) bound to. Outcome writes are fenced on it. No FK: the two tables

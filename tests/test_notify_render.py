@@ -162,6 +162,26 @@ def test_the_summary_names_the_causes_and_the_commands() -> None:
     assert text.endswith("\nref 5")
 
 
+@pytest.mark.parametrize(
+    ("cause", "shown"),
+    [
+        ("fit_failed", "fit failed: 3"),
+        ("extract_failed", "extract failed (fit has no input): 3"),
+        ("fit_held", "no fit an hour after the eligibility decision (budget cap, profile re-run?): 3"),
+        ("no_fit_step", "no fit step: the profile is missing or empty, nothing is sent: 3"),
+    ],
+)
+def test_the_summary_names_each_fit_gate_cause(cause: str, shown: str) -> None:
+    """Spec PR 18b: the gate's causes, with retry hints for every step and the profile hint when it is
+    missing."""
+    text = render_summary({"llm_failed": 0, cause: 3}, 5)
+    assert text.startswith("Daily summary: 3 vacancies are waiting for a decision.")
+    assert f"- {shown}" in text
+    for step in ("eligibility_rules", "eligibility_llm", "extract", "fit"):
+        assert f"job-radar steps retry-failed --step {step}" in text
+    assert ("Mount PROFILE_FILE" in text) == (cause == "no_fit_step")
+
+
 # -- the client ----------------------------------------------------------------------------------------------
 
 

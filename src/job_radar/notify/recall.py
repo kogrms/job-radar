@@ -10,27 +10,31 @@ lower bound on recall. With fewer than 5 sampled positives there is no point est
 
 Everything else is shown beside the estimate, never in it: notifications not sent (queued, sending, unknown,
 failed, closed before sending), sent but unanswered ones (also as a worst case: apply in the sample, skip in
-the filtered part), vacancies without a decision. A window in which p changed is refused.
+the filtered part), vacancies without a decision, and the fit gate's own sample (`fit_sample`, measured by
+`report fit`). A window in which p changed is refused, and so is one that mixes rows written with the fit
+gate and without it (docs/specs/week-3.md, PR 18b): the two filters let different populations through.
 """
 
 import math
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from job_radar.models import NOTIFICATION_STATUSES
-from job_radar.notify.enqueue import count_undecided
 
+BELGRADE = ZoneInfo("Europe/Belgrade")
+KINDS = ("filtered", "sample", "fit_sample")
 ALPHA = 0.05
 MIN_POINT_K = 5  # fewer sampled positives: bounds only
 
 
 class RecallError(Exception):
-    """The window cannot be estimated as one (p changed inside it)."""
+    """The window cannot be estimated as one (p changed inside it, or it mixes gated and non-gated rows)."""
 
 
 def _log_poisson_cdf(k: int, lam: float) -> float:
@@ -110,6 +114,7 @@ def estimate(tp: int, k: int, p: float, alpha: float = ALPHA) -> Estimate:
 @dataclass
 class RecallReport:
     since: datetime
+    until: datetime | None = None
     counts: dict[str, Counter[str]] = field(default_factory=dict)  # kind -> status -> n
     answered: Counter[str] = field(default_factory=Counter)  # kind -> sent with a first decision
     applied: Counter[str] = field(default_factory=Counter)  # kind -> first decision apply
@@ -121,26 +126,38 @@ class RecallReport:
     no_estimate: str | None = None  # why there is none, when there are notifications
 
 
-async def build_report(session: AsyncSession, *, since: datetime, now: datetime) -> RecallReport:
+async def build_report(
+    session: AsyncSession, *, since: datetime, until: datetime | None = None
+) -> RecallReport:
+    """Notifications enqueued in [since, until); `until` None: up to now."""
     rows = (
         await session.execute(
             text(
-                "SELECT n.kind, n.status, n.sample_p, h.first_decision FROM notifications n"
+                "SELECT n.kind, n.status, n.sample_p, n.gated, n.enqueued_at, h.first_decision"
+                " FROM notifications n"
                 " LEFT JOIN human_decisions h ON h.notification_id = n.id"
                 " WHERE n.kind != 'summary' AND n.enqueued_at >= :since"
+                " AND (CAST(:until AS timestamptz) IS NULL OR n.enqueued_at < :until)"
             ),
-            {"since": since},
+            {"since": since, "until": until},
         )
     ).all()
-    report = RecallReport(since=since)
-    report.counts = {kind: Counter() for kind in ("filtered", "sample")}
+    report = RecallReport(since=since, until=until)
+    report.counts = {kind: Counter() for kind in KINDS}
     ps = {row.sample_p for row in rows}
     if len(ps) > 1:
         raise RecallError(f"the sample rate changed inside the window ({sorted(ps)}): pick a later --since")
+    ungated = [row.enqueued_at for row in rows if not row.gated]
+    if ungated and len(ungated) < len(rows):
+        day = (max(ungated).astimezone(BELGRADE) + timedelta(days=1)).date()
+        raise RecallError(
+            "the window mixes notifications from before the fit gate (or with FIT_GATE=false) and with it:"
+            f" the filters differ. Gate only: --since {day:%Y-%m-%d}; before it: --until the gate's first day"
+        )
     report.p = ps.pop() if ps else None
     for row in rows:
         report.counts[row.kind][row.status] += 1
-        if row.status != "sent":
+        if row.status != "sent" or row.kind == "fit_sample":
             continue
         if row.first_decision is None:
             report.unanswered[row.kind] += 1
@@ -148,7 +165,9 @@ async def build_report(session: AsyncSession, *, since: datetime, now: datetime)
         report.answered[row.kind] += 1
         if row.first_decision == "apply":
             report.applied[row.kind] += 1
-    report.undecided = sum((await count_undecided(session, since=since, now=now)).values())
+    # As the last enqueue pass stored it: the gate's causes are computed there, from the draws.
+    stored = await session.scalar(text("SELECT undecided FROM sender_state WHERE id = 1"))
+    report.undecided = sum((stored or {}).values())
     if report.p is not None and report.answered["sample"] == 0:
         # k = 0 bounds assume the sample was shown and answered; with no answered sample they say nothing
         # (review, PR 10b: "recall >= 54%" from no evidence at all).
@@ -182,17 +201,19 @@ def _describe(e: Estimate) -> str:
 
 
 def report_lines(r: RecallReport) -> list[str]:
-    lines = [f"Notifications enqueued since {r.since:%Y-%m-%d %H:%M %Z}:"]
+    until = f" until {r.until:%Y-%m-%d %H:%M %Z}" if r.until is not None else ""
+    lines = [f"Notifications enqueued since {r.since:%Y-%m-%d %H:%M %Z}{until}:"]
     for kind, by_status in r.counts.items():
         total = sum(by_status.values())
         parts = ", ".join(f"{s} {by_status[s]}" for s in NOTIFICATION_STATUSES if by_status[s])
         closed = by_status["cancelled_closed"]
         share = f"; closed before sending {closed} of {total} ({_pct(closed / total)})" if total else ""
         lines.append(f"  {kind}: {total} ({parts or 'none'}){share}")
-    not_sent = sum(n for c in r.counts.values() for s, n in c.items() if s != "sent")
+    not_sent = sum(n for kind in ("filtered", "sample") for s, n in r.counts[kind].items() if s != "sent")
     lines.append(
         f"Not in the estimate: {not_sent} not sent; sent but unanswered: filtered {r.unanswered['filtered']},"
-        f" sample {r.unanswered['sample']}; vacancies without a decision: {r.undecided}"
+        f" sample {r.unanswered['sample']}; vacancies without a decision now (not windowed): {r.undecided};"
+        f" fit sample {sum(r.counts['fit_sample'].values())} (see report fit)"
     )
     if r.no_estimate is not None:
         lines.append("Recall: " + r.no_estimate)

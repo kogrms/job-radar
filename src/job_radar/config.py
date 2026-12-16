@@ -63,9 +63,13 @@ class Settings(BaseSettings):
     telegram_api_base: str = "https://api.telegram.org"
     notify_since: datetime | None = None
 
-    # Fit against the owner's profile (week 3, shadow: shown in Why, never filters). Without a profile file
-    # the step is left out of the chain. The profile is private: compose mounts only this one file.
+    # Fit against the owner's profile (week 3). Without a profile file the step is left out of the chain. The
+    # profile is private: compose mounts only this one file.
     profile_file: Path | None = None
+    # The fit gate (docs/specs/week-3.md, PR 18b): the bot gets only vacancies whose current fit is high or
+    # unclear, plus a blind sample of fit-low ones. With the gate on and no fit step (no profile), nothing new
+    # is sent and the summary says why. false is the rollback: the policy before the gate.
+    fit_gate: bool = True
     fit_model: str = "gpt-6-luna"
     fit_reasoning_effort: str | None = "low"
     fit_max_output_tokens: int = 1000

@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime
 
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
-from job_radar.fit.report import build_fit_report, fit_lines
+from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
 from job_radar.llm.ledger import Ledger
 from job_radar.models import NOTIFICATION_STATUSES
 from job_radar.notify import ops as notify_ops
@@ -70,7 +70,10 @@ def _parser() -> argparse.ArgumentParser:
     recall_parser.add_argument(
         "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
     )
-    fit_parser = report_sub.add_parser("fit", help="the shadow fit verdict against your decisions")
+    recall_parser.add_argument(
+        "--until", type=date.fromisoformat, help="window end, exclusive (YYYY-MM-DD, Belgrade midnight)"
+    )
+    fit_parser = report_sub.add_parser("fit", help="the fit gate's sample and the shadow fit")
     fit_parser.add_argument(
         "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
     )
@@ -197,7 +200,7 @@ async def _run(args: argparse.Namespace) -> int:
             for r in rows:
                 title = repr(r.title) if r.title is not None else "(summary)"
                 send = f"send {r.send_id} {r.send_status}" if r.send_id is not None else "no send"
-                print(f"{r.id:6} {r.kind:8} {r.status:16} {r.decision or '-':8} {send:24} {title}")
+                print(f"{r.id:6} {r.kind:10} {r.status:16} {r.decision or '-':8} {send:24} {title}")
                 if r.error:
                     print(f"       last error: {r.error}")
         elif args.command == "notifications" and args.notifications_command == "resend":
@@ -210,9 +213,10 @@ async def _run(args: argparse.Namespace) -> int:
             print(f"queued again: {ids or 'none'}")
         elif args.command == "report" and args.report_command == "recall":
             since = datetime.combine(args.since, datetime.min.time(), tzinfo=BELGRADE)
+            until = datetime.combine(args.until, datetime.min.time(), tzinfo=BELGRADE) if args.until else None
             async with sessionmaker() as session:
                 try:
-                    built = await recall.build_report(session, since=since, now=datetime.now(UTC))
+                    built = await recall.build_report(session, since=since, until=until)
                 except recall.RecallError as exc:
                     print(str(exc), file=sys.stderr)
                     return 2
@@ -220,7 +224,12 @@ async def _run(args: argparse.Namespace) -> int:
         elif args.command == "report" and args.report_command == "fit":
             since = datetime.combine(args.since, datetime.min.time(), tzinfo=BELGRADE)
             async with sessionmaker() as session:
-                print("\n".join(fit_lines(await build_fit_report(session, since=since))))
+                try:
+                    built_fit = await build_fit_report(session, since=since)
+                except FitReportError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 2
+            print("\n".join(fit_lines(built_fit)))
         elif args.command == "bot" and args.bot_command == "run":
             return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":

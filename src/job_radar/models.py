@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    Computed,
     Date,
     DateTime,
     Float,
@@ -15,11 +16,15 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    cast,
     func,
     text,
+    type_coerce,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.types import UserDefinedType
 
 SOURCES = ("ashby", "greenhouse", "lever", "workable", "himalayas")
 EVENT_KINDS = ("opened", "changed", "closed", "reopened")
@@ -44,8 +49,44 @@ DECISION_ACTIONS = ("apply", "skip", "reason", "why")
 SKIP_REASONS_HUMAN = ("location", "stack", "seniority", "company", "other")
 
 
+RAG_STRATEGIES = ("fixed", "structure")
+
+
 class Base(DeclarativeBase):
     pass
+
+
+class Vector(UserDefinedType[list[float]]):
+    """pgvector's `vector` with no fixed dimension (docs/specs/week-4.md, PR 19a: the model can change
+    without a migration). Values travel as pgvector's text form, cast on the server, so asyncpg needs no
+    codec."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        return "vector"
+
+    def bind_expression(self, bindvalue: Any) -> ColumnElement[Any]:
+        return cast(cast(bindvalue, Text), self)
+
+    def column_expression(self, colexpr: Any) -> ColumnElement[Any]:
+        # Read as text, typed as Vector again so `result_processor` turns it back into floats.
+        return type_coerce(cast(colexpr, Text), self)
+
+    def bind_processor(self, dialect: Any) -> Any:
+        def process(value: list[float] | None) -> str | None:
+            return None if value is None else "[" + ",".join(repr(float(x)) for x in value) + "]"
+
+        return process
+
+    def result_processor(self, dialect: Any, coltype: Any) -> Any:
+        def process(value: str | None) -> list[float] | None:
+            if value is None:
+                return None
+            body = value.strip("[]")
+            return [float(x) for x in body.split(",")] if body else []
+
+        return process
 
 
 class Board(Base):
@@ -380,3 +421,58 @@ class DecisionEvent(Base):
     update_id: Mapped[int] = mapped_column(BigInteger)
     ignored: Mapped[bool] = mapped_column(default=False, server_default="false")
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RagDocument(Base):
+    """One indexed source file (docs/specs/week-4.md, PR 19a). `path` is `root_name/relative`; `sha256` is of
+    the normalized, masked text; `index_version` names the chunker and masker that produced its chunks, so a
+    change in either redoes the file."""
+
+    __tablename__ = "rag_documents"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    path: Mapped[str] = mapped_column(String(512), unique=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+    index_version: Mapped[str] = mapped_column(String(32))
+    indexed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class RagChunk(Base):
+    """A slice of a document under one chunking strategy. `text` is exactly `masked[char_start:char_end]`
+    (the hit rule and citations use it); `embed_text` is what the embedding sees (heading path, a table row's
+    header, then the text). Ids are never reused: a changed document's chunks are deleted and inserted
+    anew."""
+
+    __tablename__ = "rag_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_id", "strategy", "ord"),
+        CheckConstraint(f"strategy IN {RAG_STRATEGIES!r}", name="strategy_known"),
+        CheckConstraint("char_start >= 0 AND char_end > char_start", name="offsets_valid"),
+        Index("ix_rag_chunks_embed_sha", "embed_sha"),
+        Index("ix_rag_chunks_tsv", "tsv", postgresql_using="gin"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("rag_documents.id", ondelete="CASCADE"))
+    strategy: Mapped[str] = mapped_column(String(16))
+    ord: Mapped[int] = mapped_column()
+    heading_path: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text)
+    char_start: Mapped[int] = mapped_column()
+    char_end: Mapped[int] = mapped_column()
+    embed_text: Mapped[str] = mapped_column(Text)
+    embed_sha: Mapped[str] = mapped_column(String(64))
+    tsv: Mapped[Any] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('simple'::regconfig, heading_path || ' ' || text)", persisted=True)
+    )
+
+
+class RagEmbedding(Base):
+    """One vector per (model, embed_sha): an identical embed text is never embedded twice."""
+
+    __tablename__ = "rag_embeddings"
+
+    model: Mapped[str] = mapped_column(String(64), primary_key=True)
+    embed_sha: Mapped[str] = mapped_column(String(64), primary_key=True)
+    embedding: Mapped[list[float]] = mapped_column(Vector())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

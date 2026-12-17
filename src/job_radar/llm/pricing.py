@@ -1,7 +1,8 @@
 """Model prices, USD per million tokens, standard tier, short context.
 
-From OpenAI's pricing page on 2026-11-17 (developers.openai.com/api/docs/pricing). Recheck before raising the
-budget; an unknown model id fails at startup instead of being billed as free.
+From OpenAI's pricing page on 2026-11-17 (developers.openai.com/api/docs/pricing); the embedding row was read
+there on 2026-12-17. Recheck before raising the budget; an unknown model id fails at startup instead of being
+billed as free.
 """
 
 from dataclasses import dataclass
@@ -13,12 +14,13 @@ from job_radar.llm.provider import Usage
 class Price:
     input: float
     cached_input: float
-    output: float
+    output: float = 0.0  # embeddings bill input only
 
 
 PRICES: dict[str, Price] = {
     "gpt-6-luna": Price(input=0.10, cached_input=0.01, output=0.50),
     "gpt-6.1-sol": Price(input=2.00, cached_input=0.10, output=10.00),
+    "text-embedding-3-small": Price(input=0.02, cached_input=0.02),
 }
 
 

@@ -21,6 +21,7 @@ from openai.types.shared_params import Reasoning
 from pydantic import BaseModel
 
 from job_radar.llm.provider import (
+    Embeddings,
     LLMPermanentError,
     LLMTimeoutError,
     LLMTransientError,
@@ -126,6 +127,23 @@ class OpenAIProvider:
             refusal=refusal,
             incomplete=incomplete,
             usage=usage,
+            response_model=response.model,
+            request_id=response._request_id,
+        )
+
+    async def embed(self, *, model: str, texts: list[str]) -> Embeddings:
+        # Embedding inputs have no `store` flag: they are kept under the provider's default retention
+        # (docs/specs/week-4.md, owner's answer 4). The index masks emails, phones and handles before this.
+        try:
+            response = await self._client.embeddings.create(model=model, input=texts, encoding_format="float")
+        except openai.OpenAIError as exc:
+            raise classify(exc) from exc
+        data = sorted(response.data, key=lambda d: d.index)
+        if len(data) != len(texts):
+            raise LLMTransientError(f"embeddings: {len(data)} vectors for {len(texts)} inputs")
+        return Embeddings(
+            vectors=[list(d.embedding) for d in data],
+            input_tokens=response.usage.prompt_tokens,
             response_model=response.model,
             request_id=response._request_id,
         )

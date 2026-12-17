@@ -788,3 +788,35 @@ count as held and the daily summary may fire; afterwards a vacancy that turns `h
 ahead of fresh ones. Vacancies skipped or filtered before the gate are not re-sent. A posting whose content
 flaps back to an earlier version can stay unsent until its next change (the shortcut that keeps a pass cheap
 prefers runs of the current profile, then the newest; spec, "Settled without recomputing").
+
+## 2026-12-17 — The RAG index (week 4, PR 19a)
+
+Spec: docs/specs/week-4.md, approved 2026-12-17 after three review rounds. What 19a decided and gave up:
+
+- **Indexing runs on the host, and the data still lands in Postgres.** `job-radar rag index` reads the private
+  sources; no container mounts them, so the baseline ("only the board list and the profile enter a container")
+  holds. But chunk texts, with emails, phones, handles and other people's profile links masked, are now in the
+  local database, readable by every container with `DATABASE_URL` (api, worker, bot), and the embedding inputs
+  go to OpenAI under its default retention (embeddings have no `store` flag). People's names are not masked.
+  The owner accepted this (spec, answer 4).
+- **`@name` is kept only on decorator-shaped lines inside closed code fences.** Repo docs are sources, and
+  there it is a Python decorator. Fences are parsed CommonMark style by one function the masker and the
+  chunker share; an unclosed fence is prose, so a stray fence cannot hide a handle or swallow headings.
+  Emails and phones are masked everywhere. The phone rule leaves ids (a bare digit run without `+`), dates,
+  month-year ranges, decimals, thousands-grouped amounts and ISBNs alone: they are evidence, and the review
+  found each one masked at first.
+- **A file that is skipped now (empty, too large, not UTF-8, a NUL byte) keeps its document.** It is not
+  gone: a file truncated mid-save must not lose its document.
+- **No ANN index and an untyped `vector`.** A few thousand chunks are searched exactly; the model can change
+  without a migration. Every vector query joins on the model first, so another model's dimension never meets
+  the distance operator (tested with two dimensions in one table).
+- **The on-demand cap check** (`Ledger.start_on_demand`) checks today's sum plus the call's estimate and
+  writes the `started` row in one transaction under the engine's budget lock, so two on-demand callers cannot
+  both pass on the last dollar. It does not subtract the engine's reservations for running steps: on-demand
+  spend can pass the cap by at most those (cents). The engine's next claim then sees the spend and pauses.
+- **A stopped run deletes nothing.** After a cap stop or a provider error the next run decides with a full
+  picture. The deletion guard (a missing root, a glob with no match, over 30% of documents) refuses unless
+  `--force`: a wrong root would otherwise wipe the index.
+- **No retry inside an index run.** A 429 stops the run; everything stored so far stays, and the next run
+  resumes (embeddings are cached by `(model, embed_sha)`).
+

@@ -33,6 +33,7 @@ the review) are not escapes.
 | 2026-12-17 | spec week 4 (draft 1, RAG + letter agent) | Sonnet 5.5 | 30 | 6 design bugs (#1, #2, #4, #6, #12, #16) | 1 | 23 | 0 | — |
 | 2026-12-17 | spec week 4 (draft 2, RAG + letter agent) | Sonnet 5.5 | 14 new + 13 partial closes | 4 (N1 metric bypass, N2 tool cap, N3 api env, N5 run cost) | 0 | 10 | 0 | — |
 | 2026-12-17 | spec week 4 (draft 3, RAG + letter agent) | Sonnet 5.5 | 10 | 3 (F1 cap double count, F2 chain order, F3 prep after done) | 0 | 7 | 0 | — |
+| 2026-12-17 | 19a the RAG index | Sonnet 5.5 | 8 groups (14 surviving mutants in one) | 5 | 2 | 1 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -900,3 +901,34 @@ F1: the `started` row's estimate is already in `cost_usd`, and the advisory lock
 | F10 | YAML shallow merge, `init_env.sh` early exit, abbreviations, `[::1]`, a total simplicity order, searching a partial index, where mutation checks run | NIT | All folded in |
 
 No round 4: the remaining edits are text, as in week 3, and the owner approves the spec next.
+
+## 2026-12-17 — PR 19a review (the RAG index; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Verdict: no blocking defect in the index, the lock, the ledger or the migration. The reviewer ran the suite,
+`alembic check`, hundreds of masking probes, a 4,000-document chunker fuzz, its own DB scenarios and 70
+mutants in a temp copy. Before the review the implementer's dry run over the real corpus (counts only) had
+already caught job ids, a VAT number and a month-year employment range masked as phones.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | `Vector.column_expression` cast to text, so reads returned a string, not floats; no test read a vector back | **Real** | `type_coerce` back to `Vector`; read-back test |
+| 2 | Masking leaks: a handle after a stray fence; `tel:` / `Phone:+381` (the country code leaked); no-break, en-dash and slash separators; non-ASCII and punycode emails; `telegram.me` / `telegram.dog` / `tg://` | **Real** (security) | One CommonMark fence parser (`fence_spans`) for the masker and the chunker, an unclosed fence is prose; only decorator-shaped lines in closed fences keep `@`; Unicode emails; the separators; every Telegram form; a test each |
+| 3 | False positives destroying evidence: "120 000 - 150 000 EUR", "recall 0.912 0.854 0.771", decimals, "1 234 567 890", an ISBN | **Real** | Decimal, thousands and ISBN rules in `_is_phone`; a case each in KEEP |
+| 4 | An unclosed or nested fence swallowed the headings after it, so a structure chunk crossed a heading | **Real** | The chunker uses `fence_spans` |
+| 5 | A file that becomes empty, too large or not UTF-8 was treated as gone and deleted; a NUL byte crashed the run after embedding | **Real** | Skipped files keep their documents (`kept_skipped`); NUL is a skip reason |
+| 6 | The plan was read before the lock (a following run worked from a stale snapshot); a `LedgerError` escaped as a traceback | Design | Planning moved under the lock; `LedgerError` stops the run like a provider error |
+| 7 | The phone property test was flaky ("+1 10.10.1900" is a date to the masker) and its saved example made the file fail every run | Test gap | Dotted groups left to a fixed case; the cache cleared |
+| 8 | 14 surviving mutants: deletion after a stop, sha of raw vs masked text, the explicit unlock (NullPool hid it), uppercase emails, handle length, owner-handle case, URL case, the date check, the cap and group bounds, the unbroken-string fallback, timeout billing, overlapping globs, the dry-run count | Test gap | A test each; all in the implementer's rerun |
+
+The fill pass stopping after a model switch leaves chunks without a current vector; the spec gives 19b the
+refusal to search a partial index.
+
+Mutation check after the fixes, temp copy, baseline first: 47 mutants (the implementer's 25 plus the
+reviewer's 14 survivors and 8 more for the fixes). 45 failed a test at once; two survived through other guards:
+"skipped files are gone" (the 30% deletion guard also kept the document, with only two documents) and "group
+bound 5000" (the cap split hid the oversized group). Both tests were tightened (ten documents; two
+500-character paragraphs) and both mutants now fail. 47 of 47. Full suite: 838 passed.
+
+Lesson: a test of one safety rule must put the input outside every other rule's reach, or the other rule passes
+it for the wrong reason.
+

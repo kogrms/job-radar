@@ -40,6 +40,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from job_radar.models import StepRun, Vacancy
+from job_radar.spend import BUDGET_LOCK_KEY, TODAY_UTC_SQL
 from job_radar.steps.base import RunContext, Step, StepError, StepInput, StepOutcome, TransientStepError
 
 log = logging.getLogger(__name__)
@@ -53,9 +54,6 @@ FENCE = "id = :id AND claim_token = :token AND status = 'running'"
 # asyncpg allows at most 32767 bind parameters per statement; stay well below it when chunking.
 _INSERT_CHUNK = 2000  # 4 parameters per row
 _IDS_CHUNK = 10000
-# Serializes budget-gated claims across workers (pg_advisory_xact_lock key; any constant unique to this app).
-_BUDGET_LOCK_KEY = 0x6A72_6275
-_TODAY_UTC = "date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
 # `step IN :chain`: a worker claims only steps it can run. Without it a worker whose chain lacks a step (no
 # API key, so no LLM steps) claimed those rows, raised KeyError on each and burned their attempts (PR 9 fix).
 _CLAIM_SQL = (
@@ -302,10 +300,10 @@ class Engine:
         """Claim costly rows while spend + reservations stay under the daily cap. Runs inside the claim
         transaction under an advisory lock, so two drains cannot both spend the same remaining budget."""
         assert self.budget is not None
-        await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _BUDGET_LOCK_KEY})
+        await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": BUDGET_LOCK_KEY})
         spent = float(
             await session.scalar(
-                text(f"SELECT COALESCE(sum(cost_usd), 0) FROM llm_calls WHERE created_at >= {_TODAY_UTC}")
+                text(f"SELECT COALESCE(sum(cost_usd), 0) FROM llm_calls WHERE created_at >= {TODAY_UTC_SQL}")
             )
             or 0
         )

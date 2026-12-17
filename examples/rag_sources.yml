@@ -1,0 +1,21 @@
+# Sources for `job-radar rag index` (docs/specs/week-4.md, PR 19a). The real file is private: point
+# RAG_SOURCES_FILE at it. Each root has include globs, relative to the root; a document's path in the index
+# is `root_name/relative`. Nothing is indexed unless a glob names it.
+roots:
+  private:
+    path: ~/job-search
+    include:
+      - cv.md
+      - cv-ai-infra.md
+      - linkedin.md
+      - _support/screening-questions.md
+      - "_support/applications/*/application.md"
+      - "_support/applications/*/call-prep.md"
+      - "_support/applications/*/interview-prep.md"
+      - "_support/applications/*/tech-round-prep.md"
+  repo:
+    path: ~/job-radar
+    include:
+      - README.md
+# The owner's own profile URLs and handles: kept, while everyone else's are masked.
+owner_handles: []

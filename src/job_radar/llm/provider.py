@@ -40,6 +40,16 @@ class RawCompletion:
     request_id: str | None
 
 
+@dataclass(frozen=True)
+class Embeddings:
+    """One embeddings answer: a vector per input text, in input order."""
+
+    vectors: list[list[float]]
+    input_tokens: int
+    response_model: str | None
+    request_id: str | None
+
+
 class LLMTransientError(TransientStepError):
     pass
 
@@ -71,6 +81,10 @@ class Provider(Protocol):
         max_output_tokens: int,
     ) -> RawCompletion:
         """One request, no retries. Raise LLMTransientError / LLMPermanentError / OutOfCreditsError."""
+        ...
+
+    async def embed(self, *, model: str, texts: list[str]) -> Embeddings:
+        """One embeddings request for a batch, no retries; errors as for `complete`."""
         ...
 
     async def close(self) -> None: ...

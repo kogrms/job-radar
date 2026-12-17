@@ -165,3 +165,41 @@ async def test_a_timeout_is_its_own_class() -> None:
     handler = Recorder(0, httpx2.ReadTimeout("slow"))
     with pytest.raises(LLMTimeoutError):
         await complete(provider(handler))
+
+
+# -- embeddings (docs/specs/week-4.md, PR 19a) ------------------------------------------------------------
+
+
+def embeddings_json(order: list[int], dim: int = 3) -> dict[str, Any]:
+    return {
+        "object": "list",
+        "model": "text-embedding-3-small",
+        "data": [{"object": "embedding", "index": i, "embedding": [float(i)] * dim} for i in order],
+        "usage": {"prompt_tokens": 42, "total_tokens": 42},
+    }
+
+
+async def test_embeddings_request_and_answer_in_input_order() -> None:
+    handler = Recorder(200, embeddings_json([1, 0]))
+    got = await provider(handler).embed(model="text-embedding-3-small", texts=["a", "b"])
+    sent = json.loads(handler.requests[0].content)
+    assert sent == {"model": "text-embedding-3-small", "input": ["a", "b"], "encoding_format": "float"}
+    assert handler.requests[0].url.path.endswith("/embeddings")
+    assert got.vectors == [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]  # sorted by index, not by arrival
+    assert (got.input_tokens, got.response_model) == (42, "text-embedding-3-small")
+
+
+async def test_a_short_embeddings_answer_is_transient() -> None:
+    with pytest.raises(LLMTransientError, match="1 vectors for 2 inputs"):
+        await provider(Recorder(200, embeddings_json([0]))).embed(
+            model="text-embedding-3-small", texts=["a", "b"]
+        )
+
+
+async def test_embedding_errors_are_classified_like_completions() -> None:
+    quota = {"error": {"message": "boom", "type": "x", "code": "insufficient_quota", "param": None}}
+    with pytest.raises(OutOfCreditsError):
+        await provider(Recorder(429, quota)).embed(model="text-embedding-3-small", texts=["a"])
+    bad = {"error": {"message": "boom", "type": "x", "code": "invalid_request_error", "param": None}}
+    with pytest.raises(LLMPermanentError):
+        await provider(Recorder(400, bad)).embed(model="text-embedding-3-small", texts=["a"])

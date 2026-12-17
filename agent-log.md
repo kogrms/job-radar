@@ -30,6 +30,9 @@ the review) are not escapes.
 | 2026-12-14 | spec week 3 (draft 3, fit gate) | Sonnet 5.5 | 4 | 0 | 1 | 3 | 0 | — |
 | 2026-12-14 | 18a record the fit at enqueue | Sonnet 5.5 | 4 | 0 | 3 | 1 | 0 | 0 known |
 | 2026-12-15 | 18b the fit gate | Sonnet 5.5 | 15 | 2 | 10 | 3 | 0 | 0 known |
+| 2026-12-17 | spec week 4 (draft 1, RAG + letter agent) | Sonnet 5.5 | 30 | 6 design bugs (#1, #2, #4, #6, #12, #16) | 1 | 23 | 0 | — |
+| 2026-12-17 | spec week 4 (draft 2, RAG + letter agent) | Sonnet 5.5 | 14 new + 13 partial closes | 4 (N1 metric bypass, N2 tool cap, N3 api env, N5 run cost) | 0 | 10 | 0 | — |
+| 2026-12-17 | spec week 4 (draft 3, RAG + letter agent) | Sonnet 5.5 | 10 | 3 (F1 cap double count, F2 chain order, F3 prep after done) | 0 | 7 | 0 | — |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -807,3 +810,93 @@ skipped run has no result, so it never outranks a done run of the current profil
 
 Lesson: a value the sender renders at send time (the summary) must be tested through the sender, not by calling
 the renderer with the enqueue's result — the two read different sources.
+
+## 2026-12-17 — week-4 spec review, draft 1 (RAG and the letter agent; reviewer: Claude Sonnet 5.5, pr-reviewer spec-review mode)
+
+The draft was written in one pass after the owner asked for the week's spec. The reviewer read the spec with
+the LLM layer, compose and the plan, and did not read the private sources. The implementer checked the
+load-bearing claims against the code before accepting them: `daily_cap_usd` is enforced only in the step
+engine; `spent_today()` sums every purpose, `eval:*` included; `Message` is role plus content; `CallTags`
+has no letter run. All 30 findings are closed in draft 2:
+
+| # | Finding | Verdict | Draft 2 |
+|---|---|---|---|
+| 1 | `text == masked[start:end]` cannot hold for a row chunk with its header prepended; `content_sha` undefined, so identical rows under different headings would share an embedding | **Real** | `text` (source slice) apart from `embed_text`; `embed_sha` of the latter; row offsets cover the row only |
+| 2 | A re-index removes the texts a letter cited, so the judge and the owner would read other evidence | **Real** | Runs store the returned chunk texts; chunk ids never reused |
+| 3 | The metric scores a claim copied from a wrong CV as supported (the wrong-figure case it cites) | Design | Metric named "supported by the indexed text"; numbers hard check; repo docs recommended as sources |
+| 4 | The daily cap does not gate on-demand calls; a letter eval could pass it and pause the pipeline | **Real** | A shared pre-call check; `--budget-usd` with a cost preview; behaviour at the cap stated |
+| 5 | The real curl run in the PR description would publish CV text | Security | Event types, counts and cost only; loader errors and per-question output never quote private text |
+| 6 | `delta` streams the draft before the hard checks | **Real** | Stated: deltas are a labelled draft to the owner; checks guard what is stored and the `letter` event |
+| 7 | `websearch_to_tsquery` ANDs every word: natural questions match almost nothing | Design | OR of content words with a short stop list; tested on a natural question |
+| 8 | The 0.02 tie rule is below one item's noise; "cheaper" undefined; no paired comparison | Design | Paired bootstrap per question; fixed simplicity order; only large differences claimed |
+| 9 | Unbounded structure chunks win the hit rule; multi-row quotes penalise structure | Design | 1,200-character cap for both; chunk length and top-5 tokens reported; quote limits |
+| 10 | The same fact in several files: one gold path makes the others misses; the set is circular | Design | 1–3 equivalent quotes per fact; the bias stated |
+| 11 | The file hash alone misses chunker, masker and model changes | Design | `index_version`; missing embeddings filled for the current model |
+| 12 | Two concurrent index runs and a half-finished run were unspecified | **Real** | Advisory lock; per-document transaction with the sha written last; resumable |
+| 13 | A wrong root or empty glob would delete the whole index | Design | Deletion guard with `--force` |
+| 14 | No embed method; mixed dimensions after a model switch | Gap | `Provider.embed`; queries filter by model first; tested with two dimensions |
+| 15 | The LLM layer cannot carry tool calls (`Message`, reasoning items with `store=False`, per-run cost) | Gap | New item types, `agent_turn`, `letter_run_id` on `llm_calls` |
+| 16 | No reaper for `running` rows; transitions incomplete | **Real** | Heartbeat, a sweep, and a transition table with a test per row |
+| 17 | A cancelled run's cost was under-estimated; final writes could be cancelled | Design | The ledger's over-count kept; shielded final writes |
+| 18 | An unauthenticated spending endpoint on localhost (CSRF, DNS rebinding) | Security | Bearer token and a Host allow-list; worker-via-Redis offered as owner's question 6 |
+| 19 | The 20 vacancies were contaminated: ruled-out roles, and their own folders in the index | Design | 20 recent in-profile fit-`high` vacancies with no application folder |
+| 20 | The denominator can be gamed by fewer or vaguer claims; the interval ignored clustering | Design | Claims per letter, thin letters and the `no_claim` share reported; cluster bootstrap |
+| 21 | Sol would judge its own letters | Design | Another vendor's judge by default (owner's question 4), else a caveat |
+| 22 | 5 labelled letters cannot validate the judge | Design | Blind, oversampled, per-class agreement; published as "judge not yet validated" |
+| 23 | "Sentence" undefined against line-based output; markers in the owner's copy | Design | The unit is a line, one sentence per line checked; stripped copy stored |
+| 24 | "7th call refused" contradicted "then a final turn without tools" | NIT | One rule: after 6 calls the next turn has no tools |
+| 25 | The CI injection test cannot test the model; retrieved chunks are an injection channel | Design | Called a smoke result; chunks delimited as data; a fixture chunk with an instruction |
+| 26 | The data enters Postgres and Langfuse; masking covered emails and phones only; no residual scan | Design | Stated for decisions.md; handles and profile URLs masked; residual scan in `--dry-run`; one normalization |
+| 27 | Owner's questions missed provider retention and names | NIT | Questions 4–6 added |
+| 28 | The plan says Inspect AI, not an own harness | Design | Recorded as an early harness, ported in week 5 |
+| 29 | Generated prep questions contradict the plan; no prep metric | Design | Bank questions only; prep lines judged apart |
+| 30 | Human gates inside the chain unstated | Test gap | Stated: they gate runs, not code |
+
+The NITs (edge cases, file safety, env names, architecture table name) are folded into 19a and 19c.
+
+## 2026-12-17 — week-4 spec review, round 2 (draft 2; same reviewer setup)
+
+Of draft 1's 30 findings, 16 were closed, 13 in part, and 1 wrongly (#24: the tool-cap contradiction moved
+into parallel calls). Draft 2's own fixes left 14 problems. Before accepting #11 the implementer counted the
+vacancy pool on the live DB (counts only): 54 in-profile vacancies, 13 matching an application folder, the 20
+most recent without one going back to 2026-12-01. Draft 3 splits the chain into five PRs (the judge and the
+letter eval become 19d) and closes all 14:
+
+| # | Finding | Verdict | Draft 3 |
+|---|---|---|---|
+| N1 | No check required a marker: a letter with no citations and an invented figure passed every code check; `invalid` runs' place in the rate undefined | **Real** | At least 2 cited lines; an uncited line with a number fails; first-pass rate next to the final one; `invalid` runs judged and kept |
+| N2 | Parallel tool calls overshoot the 6-call cap | **Real** | `parallel_tool_calls=false`; one call per turn |
+| N3 | The api lacks the cap, model and token settings; an existing `.env` never gets `API_TOKEN`; an empty token unspecified | **Real** | Compose list pinned by the test; 503 on an empty token; Host with port; `init_env.sh` appends idempotently; baseline change in decisions.md |
+| N4 | The 19c status table used 19d's cancellation and api start; heartbeat and conditional terminal writes unspecified; Ctrl-C missing | Design | Table split by PR; heartbeat per turn and search; `WHERE status = 'running'`; Ctrl-C → `cancelled` |
+| N5 | Query embeddings and reranks were left out of the run's cost; `letter` vs `eval:*` tags ambiguous | **Real** | Every call of a run carries `letter_run_id`; purposes listed for runs and evals |
+| N6 | "Existing retry rules" do not exist outside the engine; truncation and empty text unspecified | Design | Retries in `agent_turn` (3 attempts, backoff); truncation retried once; empty text is a check failure |
+| N7 | The cap check was not atomic and, inside `LLM.structured`, would gate claimed steps; estimates over reasoning blobs | Design | Opt-in check under the engine's advisory lock, counting started rows; estimate from the last reported input tokens |
+| N8 | The other-vendor judge sat in no PR; Q4 and Q5 disagreed; the fallback caveat covered only sol's letters | Design | 19d adds the judge provider (host CLI key only); one merged question; the caveat covers the whole table |
+| N9 | Prep had no verify items, no storage, a strategy dependency and no path filter | Gap | Code picks bank rows via `search(paths=)` over `structure` chunks; own turn, budget, columns and status; verify list |
+| N10 | The numbers check was not implementable (unit, ranges, decimal comma, vacancy numbers) | Design | Token rule and normalizer defined; the vacancy text is an allowed source; number words out |
+| N11 | The 20-vacancy selection method, pool size and freezing unspecified | Design | Pool counted; slug-prefix rule; the owner checks the list; frozen ids |
+| N12 | The default rule compared only the top two rows; rerank runs in the bootstrap unspecified | Design | The simplest row not shown worse than the top; per-question mean of the rerank runs |
+| N13 | A budget stop mid-eval leaves unbalanced model sets | Design | Interleaved by vacancy; partial tables marked; decisions on complete pairs |
+| N14 | NITs: embedding `Price`, env names, the rules-file mount, owner handles, `@` noise, several roots, marker position, Cyrillic sentence split | NIT | All folded in |
+
+## 2026-12-17 — week-4 spec review, round 3 (draft 3; same reviewer setup)
+
+Verdict: nothing fatal. Round 2's N1–N14 are closed or reduced to text holes. Round 1's #4 (the cap) stayed
+open through N7. The implementer re-read the engine's `_claim_within_budget` and the ledger before accepting
+F1: the `started` row's estimate is already in `cost_usd`, and the advisory lock is transaction-scoped. Draft
+4 closes the ten findings, except F9, which goes to the owner:
+
+| # | Finding | Verdict | Draft 4 |
+|---|---|---|---|
+| F1 | The on-demand check double-counted `started` rows, could not insert inside the lock (the ledger commits its own transaction), and ignored the engine's reservations | **Real** | Ledger sum plus the estimate; `Ledger.start` takes an optional session; overshoot up to the pipeline's in-flight reservations accepted and recorded |
+| F2 | 19d judged prep, which only 19e creates | **Real** | Prep judging and `eval:prep` move to 19e |
+| F3 | Prep ran after `done`, so cancellation, the sweep and conditional writes missed it | **Real** | The run stays `running` through prep; the letter is stored when it passes; `prep_status` records prep |
+| F4 | 19c needed a letter model and a retrieval default that 19b and 19d choose later | Design | Interim `structure` + `hybrid` and `gpt-6-luna`; the two letter models named |
+| F5 | Marker digits would fail the numbers check; substring matching lets `10` match `2010` | Design | The check runs on stripped text; whole-token matching; tests for both |
+| F6 | Retries meant several ledger rows per turn; the 60 s timeout is too short for a reasoning turn; the outcome constraint lacks `incomplete` and `cancelled` | Design | One row and one cap check per attempt; `LETTER_TIMEOUT_SECONDS`; outcomes added in 19c's migration |
+| F7 | The eval retried cap and credit failures; judging had no budget rule; `first_text` may cite unretrieved chunks | Design | Transient failures retried once in their slot; judging in pair order; unretrieved citations labelled `unsupported` by code |
+| F8 | The bank and prep searches were not in the run's evidence; scores not comparable | Design | Appended to `searches` with texts; rank only |
+| F9 | Five PRs and a second vendor in one week; 19e is not needed for the exit criteria | Scope | Owner's question 6: recommended to move 19e to week 5 |
+| F10 | YAML shallow merge, `init_env.sh` early exit, abbreviations, `[::1]`, a total simplicity order, searching a partial index, where mutation checks run | NIT | All folded in |
+
+No round 4: the remaining edits are text, as in week 3, and the owner approves the spec next.

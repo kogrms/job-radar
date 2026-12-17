@@ -32,7 +32,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from job_radar.notify.enqueue import BELGRADE, count_undecided
+from job_radar.notify.enqueue import BELGRADE, summary_counts
 from job_radar.notify.hitl import current_label, edit_text, keyboard, record_edit
 from job_radar.notify.render import Card, render_summary, render_vacancy
 from job_radar.notify.telegram import TelegramAPIError, TelegramClient, TelegramNotSent
@@ -323,7 +323,7 @@ class Sender:
 
     async def _render(self, session: AsyncSession, row: Any, send_id: int, now: datetime) -> str:
         if row.kind == "summary":
-            return render_summary(await count_undecided(session, since=self.since, now=now), send_id)
+            return render_summary(await summary_counts(session, since=self.since, now=now), send_id)
         card = Card(row.title, row.company, row.location_raw, row.source, row.first_seen_at, row.url)
         return render_vacancy(card, send_id)
 

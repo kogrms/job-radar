@@ -29,6 +29,7 @@ the review) are not escapes.
 | 2026-12-14 | spec week 3 (draft 2, fit gate) | Sonnet 5.5 | 7 new + 6 partial closes | 4 (B1–B4) | 1 | 2 | 0 | — |
 | 2026-12-14 | spec week 3 (draft 3, fit gate) | Sonnet 5.5 | 4 | 0 | 1 | 3 | 0 | — |
 | 2026-12-14 | 18a record the fit at enqueue | Sonnet 5.5 | 4 | 0 | 3 | 1 | 0 | 0 known |
+| 2026-12-15 | 18b the fit gate | Sonnet 5.5 | 15 | 2 | 10 | 3 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -777,3 +778,32 @@ run without a valid label. The implementer's four mutants were confirmed caught.
 Mutation check after the fixes, temp copy, baseline first: six mutants (any fit run instead of the current
 input's; no label guard; no FK; Why ignores the recorded fit; snapshot without fit; no `fit_fields`) all fail a
 test. Full suite: 726 passed.
+
+## 2026-12-15 — PR 18b review (the fit gate; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Verdict: no path sends an unfiltered vacancy; two real bugs, both outside what the implementer's tests drove.
+The reviewer ran the CI steps, `alembic check` on the test DB, and ~25 mutants in a temp copy.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | The sender renders the summary from `count_undecided` (SQL causes only), so the gate's four causes never reach the Telegram summary: "0 vacancies are waiting", no "Mount PROFILE_FILE". The tests called `render_summary` directly | **Real** (blocking) | `summary_counts`: fresh SQL causes plus the gate's causes stored by the last pass; a test sends the summary through the sender |
+| 2 | The shortcut takes the latest fit run by id: after a profile revert the older run is current again (the input hash is unique, no new run), but the newer `low` of the abandoned profile settles the vacancy for good | **Real** | Runs of the current profile sha come first; tested. The first fix read the step from `engine.by_name`, which holds indexes: the new test caught it |
+| 3a | `is_no` with `any` instead of `all` survives (a stale sampled `no` beside a current `yes`) | Test gap | Test: such a vacancy gets its `fit_sample` |
+| 3b | A done fit run with an invalid label counted as `fit_failed`: untested | Test gap | Test |
+| 3c | No boundary test for the one-hour hold | Test gap | 59 / 61 minutes |
+| 3d | Clock `created_at` instead of `finished_at` survives (fakes finish at once) | Test gap | The test moves `created_at` 3 h back |
+| 3e | Dropping `status != 'skipped'` in the shortcut survives | Test gap | Test: a superseded re-run does not cost a `desired_inputs` call |
+| 3f | `--until` inclusive survives | Test gap | A row exactly at `--until` |
+| 3g | The suggested `--since` from the first ungated row survives | Test gap | Two ungated days; the suggestion is the day after the last |
+| 3h | `report fit` counting unsent `fit_sample` rows survives | Test gap | A queued `fit_sample` in the gate test |
+| 3i, 3j | Perf-only filters in the fit report and Why queries | NIT (test gap) | Left: behaviour is equal |
+| 3k | Two equivalent or unreachable mutants | NIT | None |
+| 4 | `no_fit_step` can double-count a vacancy whose latest eligibility run failed or is pending | NIT | Accepted (spec: "counts every shown candidate"); only the header total grows |
+| 5 | Recall's "vacancies without a decision" is the stored global count, not windowed | NIT | The line says "now (not windowed)" |
+
+Mutation check after the fixes, temp copy, baseline first: 25 mutants, 23 fail a test. Two survive, both
+equivalent: the shortcut's status check (a non-done run has no label) and its `status != 'skipped'` filter (a
+skipped run has no result, so it never outranks a done run of the current profile). Full suite: 769 passed.
+
+Lesson: a value the sender renders at send time (the summary) must be tested through the sender, not by calling
+the renderer with the enqueue's result — the two read different sources.

@@ -2,8 +2,9 @@
 values and hand computation, a coverage simulation, and the report on real Postgres."""
 
 import asyncio
+import json
 import random
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -13,10 +14,9 @@ from job_radar import cli
 from job_radar.config import Settings
 from job_radar.db import make_sessionmaker
 from job_radar.notify import recall as recall_module
-from job_radar.notify.enqueue import count_undecided
 from job_radar.notify.recall import RecallError, build_report, estimate, fn_bound_k0, garwood, report_lines
 from tests.test_notify_sender import CHAT, check, seed
-from tests.test_steps_engine import T0, fetch, posting
+from tests.test_steps_engine import T0, posting
 
 # Garwood (1936) exact 95% limits for a Poisson count, as tabulated (e.g. Ulm 1990):
 # k -> (lower, upper).
@@ -180,7 +180,7 @@ def test_the_report_against_a_hand_computed_window(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         await window(db)
         async with make_sessionmaker(db)() as session:
-            r = await build_report(session, since=T0 - timedelta(days=1), now=T0)
+            r = await build_report(session, since=T0 - timedelta(days=1))
         assert dict(r.counts["filtered"]) == {"sent": 9, "cancelled_closed": 1}
         assert dict(r.counts["sample"]) == {"sent": 7, "unknown": 1}
         assert (r.answered["filtered"], r.applied["filtered"], r.unanswered["filtered"]) == (8, 6, 1)
@@ -215,7 +215,7 @@ def test_no_answered_sample_gives_no_estimate(db_url: str) -> None:
         for nid in (4, 5):
             await outcome(db, nid, "sent")
         async with make_sessionmaker(db)() as session:
-            r = await build_report(session, since=T0 - timedelta(days=1), now=T0)
+            r = await build_report(session, since=T0 - timedelta(days=1))
         assert r.result is None and r.worst is None
         assert (
             report_lines(r)[-1]
@@ -229,7 +229,7 @@ def test_notifications_before_the_window_are_left_out(db_url: str) -> None:
     async def scenario(db: AsyncEngine) -> None:
         await window(db)
         async with make_sessionmaker(db)() as session:
-            r = await build_report(session, since=T0 + timedelta(seconds=1), now=T0)
+            r = await build_report(session, since=T0 + timedelta(seconds=1))
         assert sum(r.counts["filtered"].values()) == 0 and sum(r.counts["sample"].values()) == 8
         assert r.result is not None and r.result.tp == 0
 
@@ -245,21 +245,26 @@ def test_a_window_in_which_p_changed_is_refused(db_url: str) -> None:
             )
         async with make_sessionmaker(db)() as session:
             with pytest.raises(RecallError, match="changed"):
-                await build_report(session, since=T0 - timedelta(days=1), now=T0)
+                await build_report(session, since=T0 - timedelta(days=1))
 
     check(db_url, scenario)
 
 
 def test_vacancies_without_a_decision_are_counted_beside_not_in(db_url: str) -> None:
+    """As the last enqueue pass stored them, the fit gate's causes included (spec PR 18b)."""
+
     async def scenario(db: AsyncEngine) -> None:
         await window(db)
-        await fetch(db, T0 + timedelta(seconds=2), [posting("u1", "Belgrade")], complete=False)
-        now = T0 + timedelta(hours=2)
+        stored = {"llm_failed": 1, "held_pending": 0, "fit_held": 2, "no_fit_step": 0}
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE sender_state SET undecided = CAST(:u AS jsonb) WHERE id = 1"),
+                {"u": json.dumps(stored)},
+            )
         async with make_sessionmaker(db)() as session:
-            r = await build_report(session, since=T0 - timedelta(days=1), now=now)
-            expected = sum((await count_undecided(session, since=T0 - timedelta(days=1), now=now)).values())
-        assert r.undecided == expected >= 1
-        assert f"vacancies without a decision: {expected}" in report_lines(r)[3]
+            r = await build_report(session, since=T0 - timedelta(days=1))
+        assert r.undecided == 3
+        assert "vacancies without a decision now (not windowed): 3;" in report_lines(r)[4]
         assert r.result is not None and (r.result.tp, r.result.k) == (6, 5)
 
     check(db_url, scenario)
@@ -290,3 +295,81 @@ def test_the_cli_prints_the_report_and_refuses_a_changed_p(
     check(db_url, change_p)
     assert asyncio.run(cli._run(args)) == 2
     assert "changed" in capsys.readouterr().err
+
+
+# -- the fit gate (docs/specs/week-3.md, PR 18b) -------------------------------------------------------------
+
+
+async def make_gated(db: AsyncEngine, where: str, *, kind: str | None = None, label: str = "high") -> None:
+    """Turn rows into what the gate writes: a done fit run, the mark, the fit sample's draw."""
+    async with db.begin() as conn:
+        ids = list(
+            (await conn.execute(text(f"SELECT id, vacancy_id FROM notifications WHERE {where}"))).all()
+        )
+        for nid, vid in ids:
+            run = await conn.scalar(
+                text(
+                    "INSERT INTO step_runs (vacancy_id, step, input_hash, status, result)"
+                    " VALUES (:v, 'fit', 'f', 'done', CAST(:r AS jsonb)) RETURNING id"
+                ),
+                {"v": vid, "r": json.dumps({"fit": label})},
+            )
+            await conn.execute(
+                text(
+                    "UPDATE notifications SET kind = COALESCE(:k, kind), gated = true, fit_run_id = :f,"
+                    " fit_label = :l, fit_sample_p = 0.1, fit_sample_salt = 'fit-sample-v1',"
+                    " fit_sample_draw = 0.05 WHERE id = :n"
+                ),
+                {"k": kind, "f": run, "l": label, "n": nid},
+            )
+
+
+def test_a_gated_window_with_all_three_kinds_keeps_the_fit_sample_out_of_the_estimate(db_url: str) -> None:
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)
+        await make_gated(db, "kind != 'summary'")
+        await seed(db, [posting(f"q{i}", "Belgrade") for i in range(3)], at=T0 + timedelta(seconds=2))
+        await make_gated(db, "id > 19", kind="fit_sample", label="low")  # ids 20-22: after the summary
+        await outcome(db, 20, "sent", "apply")
+        await outcome(db, 21, "sent")
+        await outcome(db, 22, "cancelled_closed")
+        async with make_sessionmaker(db)() as session:
+            r = await build_report(session, since=T0 - timedelta(days=1))
+        assert dict(r.counts["fit_sample"]) == {"sent": 2, "cancelled_closed": 1}
+        assert r.result is not None and (r.result.tp, r.result.k) == (6, 5)  # as without them
+        assert (r.answered["fit_sample"], r.unanswered["fit_sample"], r.applied["fit_sample"]) == (0, 0, 0)
+        lines = report_lines(r)
+        assert "  fit_sample: 3 (sent 2, cancelled_closed 1); closed before sending 1 of 3 (33%)" in lines
+        assert lines[4].startswith("Not in the estimate: 2 not sent;") and lines[4].endswith(
+            "fit sample 3 (see report fit)"
+        )
+
+    check(db_url, scenario)
+
+
+def test_a_window_mixing_gated_and_ungated_rows_is_refused_with_a_since_that_works(
+    db_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = Settings(_env_file=None, database_url=db_url)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    async def scenario(db: AsyncEngine) -> None:
+        await window(db)  # before the gate: 2026-11-01 (Belgrade)
+        midnight = datetime(2026, 11, 2, tzinfo=recall_module.BELGRADE)  # the last ungated row, on --until
+        await seed(db, [posting("m", "Belgrade")], at=midnight)
+        await seed(db, [posting(f"g{i}", "Belgrade") for i in range(2)], at=T0 + timedelta(days=3))
+        await make_gated(db, "id > 20")
+
+    check(db_url, scenario)
+    mixed = cli._parser().parse_args(["report", "recall", "--since", "2026-10-31"])
+    assert asyncio.run(cli._run(mixed)) == 2
+    err = capsys.readouterr().err
+    assert "mixes notifications" in err and "--since 2026-11-03" in err  # the day after the LAST ungated row
+    gated = cli._parser().parse_args(["report", "recall", "--since", "2026-11-03"])
+    assert asyncio.run(cli._run(gated)) == 0
+    assert "  filtered: 2 (queued 2)" in capsys.readouterr().out
+    before = cli._parser().parse_args(["report", "recall", "--since", "2026-10-31", "--until", "2026-11-02"])
+    assert asyncio.run(cli._run(before)) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Notifications enqueued since 2026-10-31 00:00 CET until 2026-11-02 00:00 CET:")
+    assert "  filtered: 10 (sent 9, cancelled_closed 1)" in out and "Recall: recall 26%" in out  # not 11

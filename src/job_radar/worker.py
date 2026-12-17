@@ -109,10 +109,14 @@ async def enqueue_notifications(ctx: dict[str, Any]) -> dict[str, Any]:
     """Decisions become outbox rows; vacancies without a decision are counted (spec PR 9)."""
     if ctx.get("sender") is None:
         return {}
-    since = get_settings().notify_since
-    assert since is not None
+    settings = get_settings()
+    assert settings.notify_since is not None
     result = await enqueue.enqueue_notifications(
-        ctx["sessionmaker"], ctx["steps"], since=since, now=datetime.now(UTC)
+        ctx["sessionmaker"],
+        ctx["steps"],
+        since=settings.notify_since,
+        now=datetime.now(UTC),
+        fit_gate=settings.fit_gate,
     )
     return asdict(result)
 

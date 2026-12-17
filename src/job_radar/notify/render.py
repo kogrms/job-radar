@@ -102,16 +102,21 @@ UNDECIDED_CAUSES = {
     "held_pending": "pending for over an hour (budget cap, credits?)",
     "absent": "no eligibility_llm run",
     "rules_failed": "eligibility_rules failed",
+    # The fit gate (docs/specs/week-3.md, PR 18b): shown by eligibility, waiting for a usable fit.
+    "fit_failed": "fit failed",
+    "extract_failed": "extract failed (fit has no input)",
+    "fit_held": "no fit an hour after the eligibility decision (budget cap, profile re-run?)",
+    "no_fit_step": "no fit step: the profile is missing or empty, nothing is sent",
 }
+RETRY_STEPS = ("eligibility_rules", "eligibility_llm", "extract", "fit")
 
 
 def render_summary(counts: dict[str, int], send_id: int) -> str:
     total = sum(counts.values())
-    lines = [f"Daily summary: {total} vacancies have no eligibility decision."]
-    lines += [f"- {UNDECIDED_CAUSES[k]}: {n}" for k, n in counts.items() if n]
-    lines += [
-        "Retry after fixing the cause:",
-        "job-radar steps retry-failed --step eligibility_rules",
-        "job-radar steps retry-failed --step eligibility_llm",
-    ]
+    lines = [f"Daily summary: {total} vacancies are waiting for a decision."]
+    lines += [f"- {UNDECIDED_CAUSES.get(k, k)}: {n}" for k, n in counts.items() if n]
+    if counts.get("no_fit_step"):
+        lines.append("Mount PROFILE_FILE (PROFILE_FILE_HOST in .env) and restart the worker.")
+    lines.append("Retry after fixing the cause:")
+    lines += [f"job-radar steps retry-failed --step {step}" for step in RETRY_STEPS]
     return _finish("\n".join(lines), send_id)

@@ -717,6 +717,20 @@ def test_status_lines_show_only_a_live_pause_and_mark_truncated_lists() -> None:
     assert "3.0 days" in paused and "\u202e" not in paused and "@\u2060evil" in paused
 
 
+def test_status_lines_show_the_fit_gate_causes() -> None:
+    st = OutboxStatus(
+        counts={"queued": 0},
+        undecided={"llm_failed": 0, "fit_failed": 1, "extract_failed": 2, "fit_held": 3, "no_fit_step": 4},
+        undecided_at=NOW,
+    )
+    [line] = [x for x in status_lines(st, spent_usd=0, cap_usd=2, now=NOW) if x.startswith("Without")]
+    assert line == (
+        "Without a decision (0.0 h ago): fit failed: 1; extract failed (fit has no input): 2;"
+        " no fit an hour after the eligibility decision (budget cap, profile re-run?): 3;"
+        " no fit step: the profile is missing or empty, nothing is sent: 4"
+    )
+
+
 # -- deployment ----------------------------------------------------------------------------------------------
 
 

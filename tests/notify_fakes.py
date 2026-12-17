@@ -274,6 +274,10 @@ class FakeFitStep:
         self.no_input = no_input
         self.profile = "p1"
 
+    @property
+    def profile_sha(self) -> str:
+        return self.profile
+
     def build_input(self, vacancy: Vacancy, upstream: StepRun | None) -> StepInput | None:
         if upstream is None or upstream.result is None or vacancy.location_raw in self.no_input:
             return None
@@ -295,3 +299,26 @@ class FakeFitStep:
             },
             prompt_version="fit-fake-v1",
         )
+
+
+class FakeExtractStep:
+    """Stands in for `extract`, between the decision and `fit` as in the real chain: locations in `fail_on`
+    fail permanently, so fit gets no input."""
+
+    name = "extract"
+    version = "t1"
+    cost_estimate_usd = 0.0
+
+    def __init__(self, *, fail_on: frozenset[str] = frozenset()) -> None:
+        self.fail_on = fail_on
+
+    def build_input(self, vacancy: Vacancy, upstream: StepRun | None) -> StepInput | None:
+        if upstream is None or upstream.result is None:
+            return None
+        payload = {"location_raw": vacancy.location_raw}
+        return StepInput(payload=payload, hash=input_hash(self.name, self.version, payload))
+
+    async def run(self, payload: dict[str, Any], ctx: RunContext) -> StepOutcome:
+        if payload["location_raw"] in self.fail_on:
+            raise PermanentStepError("induced failure")
+        return StepOutcome(result={"fields": {"seniority": "senior"}}, prompt_version="x-fake")

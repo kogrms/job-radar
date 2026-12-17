@@ -749,3 +749,37 @@ is the owner's choice and outside the code.
 
 **Cost.** None while the host is awake (one drain at a time is the norm); a burst after a wake-up drains
 over a few minutes instead of at once.
+
+## 2026-12-15 — Fit gates the bot (week 3, PR 18b)
+
+**Context.** In the 8 days to 2026-12-14 the bot got 126 vacancy messages; 9 were fit `high`. Against the
+owner's first decisions the shadow fit put 41 of 42 skips at `low`, and all 7 `low` applies were roles the owner
+later ruled out in the profile. The 2026-12-07 entry allowed filtering at ~50 negatives; the table held 42. The
+owner asked for the filter on 2026-12-14: this overrides that threshold. Spec: docs/specs/week-3.md, approved
+2026-12-14 after three review rounds.
+
+**Decision.**
+- **The gate.** A vacancy reaches the bot only if eligibility shows it (`yes` / `unclear`, or a sampled `no`)
+  AND its current fit (the done `fit` run of its current input) is `high` or `unclear`. It waits until that
+  fit is done; a fit of an older input (an edited profile) does not count.
+- **A blind sample of fit-low vacancies.** A fit-low `yes` / `unclear` with a draw below `FIT_SAMPLE_P` = 0.10
+  (salt `fit-sample-v1`, independent of the other draws) is sent as `fit_sample`, shaped like any other
+  message; Why names it only after the owner's decision. `report fit` turns its applies into an estimate of
+  what the gate loses (k / p, Garwood interval; at k = 0 an upper bound), one line per profile version. Any
+  apply there is a profile miss: a task card with the role, then the profile is fixed or p raised.
+- **The unfiltered sample of `no` decisions (owner, 2026-11-16) changes population.** Under the gate a sampled
+  `no` is sent only if it fits, so it measures "rejected by location among vacancies that fit". `SAMPLE_P` stays
+  0.30 (owner, 2026-12-14): ~2–3 messages a week instead of ~28. Recall refuses windows that mix rows written
+  with and without the gate, and gains `--until` so the pre-gate window stays readable.
+- **Stored, not inferred.** Each row says whether the gate wrote it (`gated`); every report reads that, never a
+  date. `FIT_GATE=false` is the rollback: the policy before the gate, rows not gated. The migration's
+  downgrade is not a rollback (it refuses while `fit_sample` rows exist).
+- **Never unfiltered.** With the gate on and no fit step (the profile missing or empty) nothing new is sent;
+  the shown candidates are counted as `no_fit_step` and the daily summary says to mount `PROFILE_FILE`
+  (tested). Failed fits, failed extracts and fits held over an hour are counted the same way.
+
+**What we gave up.** A profile edit re-runs fit over ~1 000 vacancies (1.5–2 h): meanwhile shown candidates
+count as held and the daily summary may fire; afterwards a vacancy that turns `high` is sent once, unmarked,
+ahead of fresh ones. Vacancies skipped or filtered before the gate are not re-sent. A posting whose content
+flaps back to an earlier version can stay unsent until its next change (the shortcut that keeps a pass cheap
+prefers runs of the current profile, then the newest; spec, "Settled without recomputing").

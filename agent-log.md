@@ -932,3 +932,24 @@ bound 5000" (the cap split hid the oversized group). Both tests were tightened (
 Lesson: a test of one safety rule must put the input outside every other rule's reach, or the other rule passes
 it for the wrong reason.
 
+## 2026-12-17 — A review item marked closed left a leak (19a, the implementer's miss)
+
+The 19a review's finding 2 listed phones the masker missed, among them "a number wrapped across a newline".
+The implementer fixed the other separators, logged finding 2 as resolved and left the wrapped number out. The
+first live index then stored the owner's own phone, wrapped across a line in the CV, in two chunks, and sent
+those chunks to the embedding API; that part cannot be undone. A direct query for phone-like text in the
+stored chunks after the run found it.
+
+Fix (masker version m2, so every document is redone; unchanged chunks keep their embeddings): one line break
+is allowed inside a number that starts with `+`, and a candidate that runs on into the next number is cut to
+its longest valid prefix (`_phone_end`), so "+381 ... 2026" no longer escapes by passing 15 digits. Three
+mutants (no line break in the class, whole candidate only, any wrap allowed) each fail a test.
+
+The PD gate then caught the owner's real number in two comments of the fix itself (an example copied from
+the query result). Replaced with synthetic numbers before any commit; `git log --all -S` finds it nowhere.
+
+Rules: when a finding lists several cases, the resolution names each case and its test, and a case left out is
+written down as left out, with the reason. After any index run over private sources, query the stored chunks
+for contact-like text before calling the run done. Examples in code and tests are synthetic, never copied
+from a query over private data.
+

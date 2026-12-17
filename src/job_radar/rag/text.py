@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
-MASKER_VERSION = "m1"  # bump on any change below: every document is then redone
+MASKER_VERSION = "m2"  # bump on any change below: every document is then redone
 
 # \w is Unicode: Cyrillic and accented addresses, punycode domains (xn--...) included.
 _EMAIL = re.compile(r"(?<![\w.+-])\w[\w.%+-]*@[\w-]+(?:\.[\w-]+)*\.[\w-]{2,}")
@@ -31,9 +31,10 @@ _URL = re.compile(
 # Telegram usernames are 5-32 characters: "@app" stays.
 _HANDLE = re.compile(r"(?<![\w.@/\[])@([A-Za-z][A-Za-z0-9_]{4,31})\b")
 # A phone candidate: digits with spaces (also no-break and thin), dots, dashes (also en dash and the
-# no-break hyphen), slashes or parentheses, on one line. Validated by `_is_phone`.
+# no-break hyphen), slashes, parentheses or one line break (a number wrapped in a CV). `_phone_end` picks the
+# longest valid phone at its start.
 _SEP = " \t\u00a0\u2009\u202f().\\-\u2010\u2011\u2013/"
-_PHONE = re.compile(rf"(?<![\w+/.-])\+?\(?\d[\d{_SEP}]{{7,22}}\d(?![\w/:-]|\.\d)")
+_PHONE = re.compile(rf"(?<![\w+/.-])\+?\(?\d[\d{_SEP}\n]{{7,24}}\d(?![\w/:-]|\.\d)")
 _MONTH_YEAR = re.compile(r"(?<!\d)\d{1,2}[./](?:19|20)\d{2}(?!\d)")  # "03.2020-07.2021"
 _DATE_START = re.compile(r"^\d{4}[-./]\d{1,2}[-./]\d{1,2}|^\d{1,2}[-./]\d{1,2}[-./]\d{2,4}")
 _DECIMAL = re.compile(r"(?<![\d.])\d+\.\d+(?![\d.])")
@@ -89,7 +90,20 @@ def _canon(value: str) -> str:
     return v.lstrip("@")
 
 
+def _phone_end(candidate: str, before: str) -> int | None:
+    """End of the longest phone at the start of `candidate`, or None. A greedy candidate may run on into the
+    next number ("+381 64 123 4567 2026"); its prefixes ending at a digit group are tried, longest first."""
+    ends = [m.end() for m in re.finditer(r"\d+", candidate)]
+    for end in reversed(ends):
+        if _is_phone(candidate[:end], before):
+            return end
+    return None
+
+
 def _is_phone(candidate: str, before: str) -> bool:
+    # One line break is allowed only inside an international number ("+381 64" / "1234567").
+    if "\n" in candidate and (not candidate.startswith("+") or candidate.count("\n") > 1):
+        return False
     groups = re.findall(r"\d+", candidate)
     digits = sum(len(g) for g in groups)
     if not 9 <= digits <= 15:
@@ -143,8 +157,13 @@ def mask(text: str, owner_handles: tuple[str, ...] = ()) -> Masked:
 
         return pattern.sub(repl, value)
 
-    def not_a_phone(m: re.Match[str]) -> bool:
-        return not _is_phone(m.group(0), m.string[max(0, m.start() - 8) : m.start()])
+    def phone(m: re.Match[str]) -> str:
+        cand = m.group(0)
+        end = _phone_end(cand, m.string[max(0, m.start() - 8) : m.start()])
+        if end is None:
+            return cand
+        counts["phone"] += 1
+        return "[phone]" + cand[end:]
 
     out = sub("email", "[email]", _EMAIL, text, keep_own)
     out = sub("url", "[url]", _URL, out, keep_own)
@@ -154,7 +173,7 @@ def mask(text: str, owner_handles: tuple[str, ...] = ()) -> Masked:
         return keep_own(m) or any(a <= m.start() < b for a, b in protected)
 
     out = sub("handle", "[handle]", _HANDLE, out, keep_handle)
-    out = sub("phone", "[phone]", _PHONE, out, not_a_phone)
+    out = _PHONE.sub(phone, out)
     return Masked(out, counts)
 
 

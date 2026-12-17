@@ -98,7 +98,7 @@ def test_generated_international_phones_are_masked(cc: int, groups: list[int], s
     phone = f"+{cc} " + sep.join(str(g) for g in groups)
     digits = sum(c.isdigit() for c in phone)
     out = mask(f"tel {phone} ok")
-    if 9 <= digits <= 15:
+    if digits >= 9:  # over 15 digits, the longest valid prefix is masked: privacy first
         assert "[phone]" in out.text and phone not in out.text
     else:
         assert out.text == f"tel {phone} ok"
@@ -180,3 +180,19 @@ def test_only_decorator_lines_in_closed_fences_keep_their_at() -> None:
     out = mask(raw).text
     assert "@dataclass" in out and '@app.get("/x")' in out and "@someone_else" not in out
     assert residual_counts(out)["at_sign"] == 0
+
+
+def test_a_phone_wrapped_across_a_line_is_masked() -> None:
+    assert mask("Belgrade · +381 64\n1234567, then").text == "Belgrade · [phone], then"
+    assert mask("call +44 20\n7946 0958").text == "call [phone]"
+
+
+def test_two_line_breaks_or_a_wrap_without_a_country_code_are_not_a_phone() -> None:
+    for value in ("in 2021\n2024 we", "ids 12345\n67890 here", "+381 64\n123\n4567 x"):
+        assert mask(value).text == value, value
+
+
+def test_a_phone_followed_by_another_number_is_still_masked() -> None:
+    assert mask("Phone +381 64 123 4567 2026 entries").text == "Phone [phone] 2026 entries"
+    # 15 digits in all: the whole run is one valid phone, and the masker errs on the side of masking.
+    assert mask("tel +7 999 123 45 67 1 234").text == "tel [phone]"

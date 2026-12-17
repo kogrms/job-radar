@@ -804,7 +804,9 @@ Spec: docs/specs/week-4.md, approved 2026-12-17 after three review rounds. What 
   chunker share; an unclosed fence is prose, so a stray fence cannot hide a handle or swallow headings.
   Emails and phones are masked everywhere. The phone rule leaves ids (a bare digit run without `+`), dates,
   month-year ranges, decimals, thousands-grouped amounts and ISBNs alone: they are evidence, and the review
-  found each one masked at first.
+  found each one masked at first. A number that starts with `+` may wrap across one line break (a CV line wrap);
+  a candidate that runs on into the next number is cut to its longest valid prefix, erring towards masking
+  (masker m2, after the first live index stored a wrapped phone).
 - **A file that is skipped now (empty, too large, not UTF-8, a NUL byte) keeps its document.** It is not
   gone: a file truncated mid-save must not lose its document.
 - **No ANN index and an untyped `vector`.** A few thousand chunks are searched exactly; the model can change

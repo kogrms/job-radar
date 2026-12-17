@@ -163,7 +163,7 @@ def test_a_new_index_version_redoes_every_file_and_reuses_embeddings(
     async def scenario(db: AsyncEngine) -> None:
         cfg = sources_file(tmp_path, corpus)
         await index(db, cfg, FakeEmbedProvider())
-        monkeypatch.setattr(rag_index, "INDEX_VERSION", "c1.m2")
+        monkeypatch.setattr(rag_index, "INDEX_VERSION", "test-next-version")
         provider = FakeEmbedProvider()
         report = await index(db, cfg, provider)
         assert (report.changed, report.unchanged) == (2, 0)

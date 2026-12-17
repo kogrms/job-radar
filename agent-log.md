@@ -34,6 +34,8 @@ the review) are not escapes.
 | 2026-12-17 | spec week 4 (draft 2, RAG + letter agent) | Sonnet 5.5 | 14 new + 13 partial closes | 4 (N1 metric bypass, N2 tool cap, N3 api env, N5 run cost) | 0 | 10 | 0 | — |
 | 2026-12-17 | spec week 4 (draft 3, RAG + letter agent) | Sonnet 5.5 | 10 | 3 (F1 cap double count, F2 chain order, F3 prep after done) | 0 | 7 | 0 | — |
 | 2026-12-17 | 19a the RAG index | Sonnet 5.5 | 8 groups (14 surviving mutants in one) | 5 | 2 | 1 | 0 | 0 known |
+| 2026-12-17 | 19b retrieval and its eval | Sonnet 5.5 | 7 groups (20 surviving mutants in one) | 3 | 1 | 3 | 0 | 0 known |
+| 2026-12-17 | 19b rework: judge, labels, blind check | Sonnet 5.5 | 8 groups (8 surviving mutants in one) | 2 | 1 | 5 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -953,3 +955,65 @@ written down as left out, with the reason. After any index run over private sour
 for contact-like text before calling the run done. Examples in code and tests are synthetic, never copied
 from a query over private data.
 
+## 2026-12-17 — PR 19b review (retrieval and its eval; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Verdict: the metric functions, the default rule and the search SQL match the spec; no wrong metric value and
+no crashing query (a fuzz of 2,704 questions through the OR tsquery gave 0 errors). The reviewer ran the suite,
+the fuzz, scratch tests for each behaviour and about 70 mutants in a temp copy, with no OpenAI call and no live
+database.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | A cap stop or any reranker error mid-eval threw the whole report away (no rows, no file, spend unreported); invalid outputs gave a traceback | **Real** | Stop errors end the eval with what it has; tested with a cap refusal, an invalid output and a transient error |
+| 2 | A budget stop inside `fixed + hybrid+rerank` marked every later row "not run", free `structure` rows included, and a default was still printed from one strategy | **Real** | Free rows of both strategies run first, rerank rows last; no default unless every strategy has a complete row |
+| 3 | The loader let a quote span a heading, run from a paragraph into a table row, or cross a whitespace-only line, all unfair to `structure`; `str.count` missed overlapping occurrences | **Real** | Every covered line is checked (blank, heading, fence, table row); occurrences counted with a lookahead |
+| 4 | Non-UTF-8 file escaped as a traceback; repeated YAML keys were silently resolved; the question was not NFC | NIT | `EvalSetError`; repeated keys refused; question normalized |
+| 5 | Passages could forge `</passage>` tags; the reranker lost the cost of a failed call | NIT | Angle brackets escaped; the exception's cost is kept |
+| 6 | The budget check and the preview assumed one attempt per rerank call; `--k 0` / `--runs 0` accepted | NIT | Budgeted at `MAX_ATTEMPTS`; positive ints only |
+| 7 | 20 surviving mutants: candidate order in `choose`, fts vs hybrid order, the 95% level, pair length, the model and strategy filters of the completeness check, fts ranking, the RRF and candidate constants, `index_version` in the stale check, the budget boundary, K, top-5 tokens, MRR averaging, chunk length on `text`, the completeness check of the second strategy, the 1-3 bounds, strip, NFC, duplicate scores, the reranker's cap | Test gap | A test each |
+
+`fts` skipping the completeness check is kept: it needs no vectors (decisions.md, week 4).
+
+Mutation check after the fixes, temp copy, baseline first: the first 29 plus the reviewer's 20 and 13 for the
+fixes. Two survived at first: the up-front completeness check of the second strategy (search also refuses, so
+only the spend before the refusal differed) and "choose from one strategy" (no test had one strategy complete
+and the other not). Both tests tightened; 34 of 34 in the second round. Full suite: 907 passed.
+
+The first live run of the eval (25 private questions, $0.05) showed that most misses were not misses: the
+sources restate each fact in many folders, and a gold set of at most three quotes per fact counts a correct
+chunk from another folder as a miss. Measured recall was 0.30-0.45 for every row. The metric needs a pooled,
+judged gold before its numbers mean anything; that is the owner's decision (spec change), see the week-4 spec.
+Card 0015 records the duplicate chunks filling the top k.
+
+
+## 2026-12-17 — PR 19b rework review (the judge, the label file, the blind check, the cost rule; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+The first live run showed the quote gold undercounting (entry above). The owner kept the $2 cap, so the rework
+judges the pool with `gpt-6-luna`, keeps the labels, checks the judge against `gpt-6.1-sol` and the owner on a
+blind sample, chooses by cost, and holds every eval to half the cap (spec, "amended 2026-12-17"). The reviewer
+read the diff and the spec, ran the tests and 43 mutants in a temp copy; no OpenAI call, no live database.
+Verdict: no bug in the label keys, the budget arithmetic or the direction of the comparison.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | The sheet split a passage on `\n` but the parser on every `str.splitlines` boundary (`\x0b`, `\x1c`, `\u2028`, ...): a passage could forge an answer or a section header and corrupt the owner's kappa | **Real** | The sheet splits the passage the way the parser does; a test for each of the nine boundaries |
+| 2 | A default was chosen from a stopped or partial table: rows complete from cached labels next to unjudged ones, or free rows with rerank never measured | **Real** | A default only from a finished table: no stop, no partial row, both strategies present. Replaces the earlier "every strategy has a complete row" |
+| 3 | A stop in the rerank stage loses the rerank calls already paid; a rerun pays them again | Design | Kept: rerank output is not cached; at most the rerank stage (~$0.05) is redone. Recorded in decisions.md |
+| 4 | A batch the judge never answers validly stops every rerun at the same place | NIT | The stop names the question; a rerun asks again (answers vary). A batch is not skipped: its rows would stay partial anyway |
+| 5 | Any malformed line in the label file, such as one cut by a crash mid-append, blocked the eval until hand-edited | NIT | The file is a cache: bad lines are skipped, counted and printed, their pairs judged again; an append after a cut line starts a new line |
+| 6 | The judge's per-call bound and the preview were not strict upper bounds (overhead under the instructions' size, no retry growth, a ceiling over both stages together) | NIT | The bound covers the instructions, the tags and a retry carrying the rejected answer; the preview takes a ceiling per stage |
+| 7 | `judge-check` did not check that the index is current, so stale offsets could misplace the gold-hit exclusion; one chunk id per label key | NIT | A stale index is refused. One chunk per key is kept: a label is about the passage text, which includes its path |
+| 8 | Surviving mutants: precision@5 and recall@10 averaging over runs, the batch split, judging after a stop, the one-line question and facts on the sheet, a second answer line, the CLI's eval cap; no test for a resumed stop with cached rows | Test gap | A test each, including an end-to-end CLI test that runs the eval and the blind check and shows each eval call refused at half the cap |
+
+Mutation check after the fixes, temp copy, baseline first: 35 mutants over the judge, the label file, the
+sheet, the stages, the choice and the CLI cap. Three survived the first round: recall@10 averaged from run 1
+only (the fixture's top 10 holds every chunk, so recall@10 never differed between runs), judging after a
+rerank-stage stop (no finished rerank run had unjudged chunks), and a choice next to a partial row without a
+stop (labels read with no judge). Tests now use a top 2 or 3 where the fixture is too small; 35 of 35 in the
+second round. Full suite: 940 passed.
+
+Live runs (private set, $0.097 and $0.035 with the label file): with judged relevance recall@5 is 0.74-0.84
+for the free rows and 0.92-0.96 for rerank; the judge marked 51 of 52 gold-quote facts. Between the runs the
+owner fixed q17, whose only fact was a duty line rather than the job itself; the choice then moved from
+`fixed + vector` to `structure + hybrid+rerank` (interval [+0.02, +0.24]). Rerank and judge are the same
+model, so the blind check decides whether that gain is real.

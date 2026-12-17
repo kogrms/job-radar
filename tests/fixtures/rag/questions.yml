@@ -1,0 +1,28 @@
+# Synthetic eval set over the fixture corpus (tests only).
+questions:
+  - id: fq1
+    lang: en
+    question: What sped up report generation?
+    facts:
+      - quotes:
+          - {path: fx/profile.md, quote: "Cut report generation time 3.2× by caching the totals."}
+  - id: fq2
+    lang: en
+    question: Which React dashboard did you ship?
+    facts:
+      - quotes:
+          - {path: fx/profile.md, quote: "Shipped a React dashboard used by 40 support agents."}
+  - id: fq3
+    lang: en
+    question: How many years of backend Python?
+    facts:
+      - quotes:
+          - {path: fx/profile.md, quote: "| Backend | Python, FastAPI, Postgres | 5 |"}
+  - id: fq4
+    lang: ru
+    question: Что спросили про зарплатные ожидания?
+    facts:
+      - quotes:
+          - {path: fx/notes/call-2026-10-01.md, quote: "Спросили про зарплатные ожидания"}
+      - quotes:
+          - {path: fx/notes/call-2026-10-01.md, quote: "Asked about Go. Answered with a weekend chat app."}

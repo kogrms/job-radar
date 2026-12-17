@@ -1,21 +1,23 @@
 """Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`,
-`report recall | fit`, `rag index`."""
+`report recall | fit`, `rag index | search | eval | judge-check`."""
 
 import argparse
 import asyncio
+import json
 import logging
 import signal
 import sys
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
 from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
-from job_radar.llm.ledger import Ledger
+from job_radar.llm.ledger import DailyCapReached, Ledger
 from job_radar.llm.openai_provider import OpenAIProvider
-from job_radar.models import NOTIFICATION_STATUSES
+from job_radar.models import NOTIFICATION_STATUSES, RAG_STRATEGIES
 from job_radar.notify import ops as notify_ops
 from job_radar.notify import recall
 from job_radar.notify.bot import Bot, BotStopped
@@ -23,10 +25,35 @@ from job_radar.notify.enqueue import BELGRADE
 from job_radar.notify.render import Card, render_vacancy
 from job_radar.notify.telegram import TelegramClient
 from job_radar.rag.embed import Embedder
+from job_radar.rag.evalset import EvalSetError, Question, load_eval_set
+from job_radar.rag.evaluate import StaleIndex, preview_usd, report_lines, run_eval
 from job_radar.rag.index import IndexLocked, index_lines, run_index
+from job_radar.rag.judge import PROMPT_VERSION as JUDGE_PROMPT_VERSION
+from job_radar.rag.judge import FactJudge, Judgments, JudgmentsError
+from job_radar.rag.judgecheck import (
+    SheetError,
+    candidate_pairs,
+    judge_sample,
+    load_key,
+    render_sheet,
+    sample,
+    score_lines,
+    sheet_key,
+)
+from job_radar.rag.rerank import LLMReranker
+from job_radar.rag.search import METHODS, IndexIncomplete, Retriever
 from job_radar.rag.sources import SourcesError, collect, load_config
+from job_radar.rag.text import mask, normalize
+from job_radar.spend import EVAL_CAP_SHARE, eval_cap_usd
 from job_radar.steps import ops
-from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd
+from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd, make_llm
+
+
+def _positive(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -84,6 +111,21 @@ def _parser() -> argparse.ArgumentParser:
     rag_index = rag_sub.add_parser("index", help="chunk, embed and store the sources (RAG_SOURCES_FILE)")
     rag_index.add_argument("--dry-run", action="store_true", help="count only; no writes, no calls")
     rag_index.add_argument("--force", action="store_true", help="delete even when the guard refuses")
+    rag_search = rag_sub.add_parser("search", help="search the index and print the top chunks (local use)")
+    rag_search.add_argument("question")
+    rag_search.add_argument("--k", type=_positive, default=5)
+    rag_search.add_argument("--strategy", choices=RAG_STRATEGIES, default=None)
+    rag_search.add_argument("--method", choices=METHODS, default=None)
+    rag_search.add_argument("--path", action="append", default=None, help="only documents under this prefix")
+    rag_eval = rag_sub.add_parser("eval", help="recall of both strategies x four methods (RAG_EVAL_FILE)")
+    rag_eval.add_argument("--budget-usd", type=float, required=True, help="stop the eval at this spend")
+    rag_eval.add_argument("--runs", type=_positive, default=3, help="runs of the rerank rows (default 3)")
+    rag_check = rag_sub.add_parser(
+        "judge-check", help="a blind sheet to check the eval's judge, or --score a filled one"
+    )
+    rag_check.add_argument("--size", type=_positive, default=40, help="pairs on the sheet (default 40)")
+    rag_check.add_argument("--budget-usd", type=float, default=0.30, help="the check judge's spend limit")
+    rag_check.add_argument("--score", type=Path, default=None, help="a filled sheet: print the agreement")
 
     fit_parser = report_sub.add_parser("fit", help="the fit gate's sample and the shadow fit")
     fit_parser.add_argument(
@@ -202,6 +244,200 @@ async def _rag_index(
     return 1 if report.stopped or report.deletion_refused else 0
 
 
+def _rag_sources_docs() -> tuple[dict[str, str], str | None]:
+    """Current masked texts of the sources, or why they cannot be read."""
+    settings = get_settings()
+    if settings.rag_sources_file is None:
+        return {}, "RAG_SOURCES_FILE is not set"
+    try:
+        cfg = load_config(settings.rag_sources_file)
+    except SourcesError as exc:
+        return {}, str(exc)
+    return {f.key: mask(normalize(f.text), cfg.owner_handles).text for f in collect(cfg).files}, None
+
+
+async def _rag_search(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    llm = make_llm(settings, sessionmaker)
+    if llm is None:
+        print("OPENAI_API_KEY is not set: the query needs an embedding", file=sys.stderr)
+        return 2
+    method = args.method or settings.rag_method
+    try:
+        embedder = Embedder(
+            llm.provider, llm.ledger, model=settings.rag_embed_model, cap_usd=settings.llm_daily_cap_usd
+        )
+        reranker = LLMReranker(llm, model=settings.rag_rerank_model, cap_usd=settings.llm_daily_cap_usd)
+        retriever = Retriever(
+            sessionmaker,
+            embedder,
+            settings.rag_embed_model,
+            args.strategy or settings.rag_strategy,
+            method,
+            reranker if method == "hybrid+rerank" else None,
+        )
+        found = await retriever.search(args.question, args.k, paths=args.path)
+    except (IndexIncomplete, DailyCapReached) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        await llm.close()
+    for rank, f in enumerate(found, 1):
+        snippet = " ".join(f.text.split())[:200]
+        print(f"{rank}. [{f.chunk_id}] {f.heading_path}\n   {snippet}")
+    return 0
+
+
+def _eval_inputs() -> tuple[Path, list[Question], dict[str, str]] | str:
+    """The eval set file, its questions and the current masked sources, or why they cannot be had."""
+    settings = get_settings()
+    if settings.rag_eval_file is None:
+        return "RAG_EVAL_FILE is not set"
+    docs, problem = _rag_sources_docs()
+    if problem:
+        return problem
+    try:
+        return settings.rag_eval_file, load_eval_set(settings.rag_eval_file, docs), docs
+    except EvalSetError as exc:
+        return str(exc)
+
+
+def _label_file(eval_file: Path) -> Path:
+    """The judges' labels: kept between runs, next to the eval set."""
+    return eval_file.parent / "judgments.jsonl"
+
+
+def _results_dir(eval_file: Path) -> Path:
+    out = eval_file.parent / "results"
+    out.mkdir(exist_ok=True)
+    return out
+
+
+async def _rag_eval(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    inputs = _eval_inputs()
+    if isinstance(inputs, str):
+        print(inputs, file=sys.stderr)
+        return 2
+    eval_file, questions, docs = inputs
+    try:
+        judgments = Judgments.load(_label_file(eval_file), settings.rag_judge_model, JUDGE_PROMPT_VERSION)
+    except JudgmentsError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if judgments.skipped:
+        print(f"{judgments.skipped} lines of the label file do not parse: skipped, their pairs judged again")
+    llm = make_llm(settings, sessionmaker)
+    if llm is None:
+        print("OPENAI_API_KEY is not set", file=sys.stderr)
+        return 2
+    cap = eval_cap_usd(settings.llm_daily_cap_usd)
+    embedder = Embedder(
+        llm.provider, llm.ledger, model=settings.rag_embed_model, cap_usd=cap, purpose="eval:rag:embed"
+    )
+    reranker = LLMReranker(llm, model=settings.rag_rerank_model, cap_usd=cap, purpose="eval:rag:rerank")
+    judge = FactJudge(llm, model=settings.rag_judge_model, cap_usd=cap)
+    search_usd, judge_usd = preview_usd(
+        questions,
+        embed_model=settings.rag_embed_model,
+        rerank_model=settings.rag_rerank_model,
+        rerank_max_output=reranker.max_output_tokens,
+        runs=args.runs,
+        judge_model=judge.model,
+        judge_max_output=judge.max_output_tokens,
+    )
+    print(
+        f"{len(questions)} questions; upper bounds: search and rerank ${search_usd:.2f}, judging"
+        f" ${judge_usd:.2f} with no saved labels ({len(judgments.labels)} saved); budget"
+        f" ${args.budget_usd:.2f}\n"
+        f"The eval stops once today's spend, pipeline included, reaches ${cap:.2f}"
+        f" ({EVAL_CAP_SHARE:.0%} of the daily cap): the rest is the pipeline's."
+    )
+    try:
+        report = await run_eval(
+            sessionmaker,
+            questions,
+            docs,
+            embedder=embedder,
+            reranker=reranker,
+            judge=judge,
+            judgments=judgments,
+            budget_usd=args.budget_usd,
+            runs=args.runs,
+        )
+    except (StaleIndex, IndexIncomplete, DailyCapReached) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        await llm.close()
+    lines = report_lines(report, len(questions))
+    print("\n".join(lines))
+    out_dir = _results_dir(eval_file)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    (out_dir / f"rag-eval-{stamp}.txt").write_text("\n".join(lines) + "\n")
+    with (out_dir / f"rag-eval-{stamp}.jsonl").open("w") as fh:
+        for item in report.details:
+            fh.write(json.dumps(item) + "\n")
+    print(f"per-question results: {out_dir}/rag-eval-{stamp}.jsonl")
+    return 1 if report.stopped else 0
+
+
+async def _rag_judge_check(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    inputs = _eval_inputs()
+    if isinstance(inputs, str):
+        print(inputs, file=sys.stderr)
+        return 2
+    eval_file, questions, docs = inputs
+    labels = _label_file(eval_file)
+    try:
+        if args.score is not None:
+            key = load_key(args.score.with_suffix(".json"))
+            judge = Judgments.load(labels, key["judge"]["model"], key["judge"]["prompt"])
+            check = Judgments.load(labels, key["check"]["model"], key["check"]["prompt"])
+            print("\n".join(score_lines(args.score.read_text(encoding="utf-8"), key, judge, check)))
+            return 0
+        judge = Judgments.load(labels, settings.rag_judge_model, JUDGE_PROMPT_VERSION)
+        check = Judgments.load(labels, settings.rag_judge_check_model, JUDGE_PROMPT_VERSION)
+    except (JudgmentsError, SheetError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        pairs = await candidate_pairs(sessionmaker, questions, docs, judge)
+    except StaleIndex as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not pairs:
+        print(f"no {judge.model} labels of the current eval set: run `rag eval` first", file=sys.stderr)
+        return 2
+    picked = sample(pairs, args.size)
+    llm = make_llm(settings, sessionmaker)
+    if llm is None:
+        print("OPENAI_API_KEY is not set", file=sys.stderr)
+        return 2
+    cap = eval_cap_usd(settings.llm_daily_cap_usd)
+    check_judge = FactJudge(llm, model=check.model, cap_usd=cap)
+    try:
+        stopped = await judge_sample(picked, docs, check_judge, check, args.budget_usd)
+    finally:
+        await llm.close()
+    out_dir = _results_dir(eval_file)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    sheet = out_dir / f"judge-check-{stamp}.md"
+    sheet.write_text(render_sheet(picked, docs) + "\n", encoding="utf-8")
+    sheet.with_suffix(".json").write_text(json.dumps(sheet_key(picked, judge, check), indent=1) + "\n")
+    positive = sum(1 for p in picked if p.label)
+    print(
+        f"{len(picked)} pairs ({positive} the judge called stating a fact) from {len(pairs)} candidates;"
+        f" {check.model} cost ${check_judge.cost_usd:.4f}"
+    )
+    print(f"sheet: {sheet}\nfill in the answers, then: job-radar rag judge-check --score {sheet}")
+    if stopped:
+        print(f"stopped: {stopped}; the score will skip pairs without a {check.model} label", file=sys.stderr)
+        return 1
+    return 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     settings = get_settings()
     engine = make_engine(settings.database_url)
@@ -283,6 +519,12 @@ async def _run(args: argparse.Namespace) -> int:
             print("\n".join(fit_lines(built_fit)))
         elif args.command == "rag" and args.rag_command == "index":
             return await _rag_index(args, engine, sessionmaker)
+        elif args.command == "rag" and args.rag_command == "search":
+            return await _rag_search(args, sessionmaker)
+        elif args.command == "rag" and args.rag_command == "eval":
+            return await _rag_eval(args, sessionmaker)
+        elif args.command == "rag" and args.rag_command == "judge-check":
+            return await _rag_judge_check(args, sessionmaker)
         elif args.command == "bot" and args.bot_command == "run":
             return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":

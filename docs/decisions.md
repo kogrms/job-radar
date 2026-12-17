@@ -822,3 +822,64 @@ Spec: docs/specs/week-4.md, approved 2026-12-17 after three review rounds. What 
 - **No retry inside an index run.** A 429 stops the run; everything stored so far stays, and the next run
   resumes (embeddings are cached by `(model, embed_sha)`).
 
+
+## 2026-12-17 — Retrieval and its eval (week 4, PR 19b)
+
+Spec: docs/specs/week-4.md, PR 19b, amended 2026-12-17 after the first live run (judged relevance, the cost
+rule, the eval share of the cap). The table, from the second live run (25 private questions, rerank rows run
+3 times; $0.035 with the saved labels, $0.097 for the first full run):
+
+| row | recall@5 | recall@10 | P@5 | MRR | chunk chars | top-5 tokens |
+|---|---|---|---|---|---|---|
+| fixed + vector | 0.840 | 0.920 | 0.416 | 0.793 | 701 | 1785 |
+| fixed + fts | 0.800 | 0.840 | 0.392 | 0.634 | 701 | 1817 |
+| fixed + hybrid | 0.780 | 0.840 | 0.448 | 0.697 | 701 | 1790 |
+| structure + vector | 0.820 | 0.900 | 0.448 | 0.743 | 407 | 1261 |
+| structure + fts | 0.760 | 0.880 | 0.312 | 0.558 | 407 | 1632 |
+| structure + hybrid | 0.840 | 0.940 | 0.440 | 0.745 | 407 | 1417 |
+| fixed + hybrid+rerank | 0.953 (0.94-0.96) | 0.960 | 0.659 | 0.888 | 701 | 1817 |
+| **structure + hybrid+rerank** | **0.960 (0.96-0.96)** | 0.980 | 0.696 | 0.873 | 407 | 1563 |
+
+**Chosen: `structure + hybrid+rerank`** (now the config default). The best free row is `fixed + vector`
+(0.84, level with `structure + hybrid` and ahead on MRR). Rerank minus it, paired bootstrap over questions:
+95% interval [+0.020, +0.240], shown better. It wins on 4 questions and loses on none. A rerank call costs
+about $0.0003 (median 3.3 s, p90 4.6 s, from the ledger) per search.
+
+What was decided and what it cost:
+
+- **Relevance is judged, not only quoted.** The first run, on gold quotes alone, scored every row 0.30-0.45:
+  each fact is restated across dozens of application folders, so correct chunks from folders the quotes do not
+  name counted as misses. Now a chunk states a fact when it hits a gold quote or the judge says so. The judge
+  reads each (question, passage) of every row's top 10 once; 1,120 pairs cost ~$0.05, and labels are kept, so
+  a rerun pays only for new passages.
+- **`gpt-6-luna` judges, checked twice.** Judging the pool with `gpt-6.1-sol` would cost ~$0.8, too much for the
+  eval share of the cap.
+  - On the known positives (gold-quote hits) luna marked 51 of 52 facts.
+  - The owner checked 40 blind pairs that no quote decides (55 fact decisions, half of the pairs luna called
+    positive). luna: same answer on 45 of 55 (82%), Cohen's kappa 0.61. sol: 42 of 55 (76%), kappa 0.52.
+  - The rule set before the check: switch to sol if luna's kappa is under 0.6 or lower than sol's by more than
+    0.1. luna stays. The cheaper judge was the closer one.
+  - **Given up:** luna is more lenient than the owner (precision 0.71, recall 0.79 against him). The owner counts
+    a fact only when the passage gives the part that answers the question, so absolute recall here is
+    optimistic. That is card 0016. No sign it favours rerank: none of luna's five wrong "yes" pairs was in the
+    chosen row's top 5.
+- **The default rule is by cost, replacing "the simplest row not shown worse".** With 25 questions the old rule
+  picked `fixed + vector` at 0.32 over `structure + hybrid` at 0.44, rows of equal cost, on noise alone. Free
+  rows cost the same, so the best mean wins; rerank is paid per search, so it must be shown better than the
+  best free row. No default is chosen from a stopped or partial table.
+- **The margin is narrow, and one gold fix moved it.** In the first judged run the low end was exactly 0.000,
+  so the free row was chosen. Between the runs the owner fixed q17. Its only fact was a duty line rather than
+  the job itself, so no method could be credited; the fix added the job title and dates. That is a change made
+  after seeing results, recorded here. If search latency matters more than recall, `structure + hybrid` (0.84,
+  no LLM call) is the fallback: set `RAG_METHOD=hybrid`.
+- **Evals spend at most half the daily cap** (`EVAL_CAP_SHARE`). The owner kept the $2 cap. An eval stops once
+  the day's total, pipeline included, reaches $1. The busiest pipeline day so far spent $0.89.
+- **Rerank output is not cached.** A stop in the rerank stage repays that stage (~$0.05) on the rerun. Judge
+  labels resume; rerank calls do not.
+- **Known biases, stated in the README later.**
+  - The questions were drafted from the corpus they test.
+  - Judge, reranker and the letter generator are all OpenAI models; the owner's blind check is the only
+    independent signal.
+  - 25 questions only claim large differences.
+- **An own harness for now.** The loaders, metrics and judge are plain functions; week 5 ports the harness
+  to Inspect AI and reuses them.

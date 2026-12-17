@@ -70,7 +70,10 @@ class LLM:
         check: Callable[[T], str | None] | None = None,
         reasoning_effort: str | None = None,
         max_output_tokens: int = 4000,
+        cap_usd: float | None = None,
     ) -> Structured[T]:
+        """`cap_usd` marks an on-demand call (no engine claim gates it): each attempt then checks the daily
+        cap and writes its ledger row atomically (`Ledger.start_on_demand`), or raises DailyCapReached."""
         messages = [Message("user", user_input)]
         spent = 0.0
         problem = ""
@@ -82,9 +85,23 @@ class LLM:
                     output_tokens=max_output_tokens,
                 )
                 # If this task is cancelled (hard timeout) or killed mid-request, the row keeps the estimate.
-                call_id = await self.ledger.start(
-                    tags, attempt=attempt, model=model, prompt_version=prompt_version, estimate_usd=estimate
-                )
+                if cap_usd is None:
+                    call_id = await self.ledger.start(
+                        tags,
+                        attempt=attempt,
+                        model=model,
+                        prompt_version=prompt_version,
+                        estimate_usd=estimate,
+                    )
+                else:
+                    call_id = await self.ledger.start_on_demand(
+                        tags,
+                        attempt=attempt,
+                        model=model,
+                        prompt_version=prompt_version,
+                        estimate_usd=estimate,
+                        cap_usd=cap_usd,
+                    )
                 gen = self.tracer.generation(
                     name=f"{tags.purpose}:{tags.role}",
                     model=model,

@@ -101,6 +101,10 @@ services:
     # settings; no OpenAI key, Redis or Langfuse. Without TELEGRAM_OWNER_ID it runs in setup mode: it answers
     # nobody and logs the user id of every /start. It stops (exit 3) if another process polls the same bot.
     command: job-radar bot run
+    # Restarts like api and worker. With no policy, a Docker restart on 2026-12-11 left it down for five days
+    # unnoticed. A config error (exit 3: another poller, a wrong token) now shows as "Restarting" in
+    # `docker compose ps`, with its reason in `docker compose logs bot`.
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://job_radar:job_radar@db:5432/job_radar
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}

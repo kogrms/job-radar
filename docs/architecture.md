@@ -45,7 +45,7 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1�
 | Scoring | Fit against the owner's profile (target roles, core stack, not-a-fit list): `fit` step after extract, high / low / unclear with a quote. Shadow first: shown in Why after a decision, compared with the owner's taps (`report fit`), filters nothing until measured | API model (luna); local model cascade W4 | W3 (shadow since 2026-12-07) |
 | Workflow state | Each step's status, result and error stored separately; steps idempotent; resumes after `kill -9` | Postgres (`step_runs`, state-based reconcile, leases with fenced commits) + arq cron | W2 |
 | Telegram notifications | One message per shown vacancy, buttons apply / skip / why; every decision becomes a label; 30% of `no` decisions shown unfiltered | Outbox table + sender cron (at-most-once), own httpx client, bot process in its own container | W2 |
-| RAG | Chunks of `cv.md`, `log.md`, past application folders; hybrid search + reranking; recall@k | pgvector + Postgres FTS | W3 |
+| RAG | Chunks of `cv.md`, past application folders and repo docs (`log.md` left out, week-4 spec), two chunking strategies; hybrid search + reranking; recall@k | pgvector + Postgres FTS, `text-embedding-3-small` | W4 (plan W3) |
 | Letter agent | Writes a cover letter and screening prep; every claim cites a chunk; unsupported-claim rate measured | LLM with tools, SSE | W3 |
 | Evals | Frozen scoring set, eligibility benchmark, model table (accuracy × p50/p95 × cost × invalid rate), LLM judge, CI gate | Inspect AI, Langfuse datasets, GitHub Actions | W1 baseline, W4 |
 | MCP server | Tools: `search_vacancies`, `get_vacancy`, `explain_score`, `propose_decision` | MCP Python SDK | W5 |
@@ -94,7 +94,7 @@ Source plan: `/Users/k/job-search/ai-engineer-plan.md`. Week numbers below (W1�
 - **Public repo:** code, synthetic fixtures, docs. **Private dir** (`/Users/k/job-search/`): past decisions,
   vacancy texts, labels, CV. The repo reads it by path from env; CI never sees it.
 - **Postgres tables (grow by week):** `vacancies`, `vacancy_events` (W1) → `step_runs` (every step's result,
-  extraction included), `human_decisions` (W2) → `chunks` with embeddings (W3) → `eval_runs` (W4).
+  extraction included), `human_decisions` (W2) → `rag_documents`, `rag_chunks`, `rag_embeddings` (W4) → `eval_runs` (W4).
 
 ## What the finished repo shows
 

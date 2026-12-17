@@ -74,6 +74,11 @@ class Settings(BaseSettings):
     fit_reasoning_effort: str | None = "low"
     fit_max_output_tokens: int = 1000
 
+    # RAG index (docs/specs/week-4.md, PR 19a). The sources file is private (roots, globs, the owner's
+    # handles); indexing runs on the host, so no container gets it. Nothing is indexed without it.
+    rag_sources_file: Path | None = None
+    rag_embed_model: str = "text-embedding-3-small"
+
     # Private data (past decisions, vacancy texts, labels). Never copied into the repo; unset in CI.
     private_dir: Path | None = None
     # Boards to poll (YAML, see examples/boards.yml). Personal, so it lives in the private dir.

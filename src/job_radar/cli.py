@@ -1,5 +1,5 @@
 """Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`,
-`report recall`."""
+`report recall | fit`, `rag index`."""
 
 import argparse
 import asyncio
@@ -8,10 +8,13 @@ import signal
 import sys
 from datetime import UTC, date, datetime
 
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
 from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
 from job_radar.llm.ledger import Ledger
+from job_radar.llm.openai_provider import OpenAIProvider
 from job_radar.models import NOTIFICATION_STATUSES
 from job_radar.notify import ops as notify_ops
 from job_radar.notify import recall
@@ -19,6 +22,9 @@ from job_radar.notify.bot import Bot, BotStopped
 from job_radar.notify.enqueue import BELGRADE
 from job_radar.notify.render import Card, render_vacancy
 from job_radar.notify.telegram import TelegramClient
+from job_radar.rag.embed import Embedder
+from job_radar.rag.index import IndexLocked, index_lines, run_index
+from job_radar.rag.sources import SourcesError, collect, load_config
 from job_radar.steps import ops
 from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd
 
@@ -73,6 +79,12 @@ def _parser() -> argparse.ArgumentParser:
     recall_parser.add_argument(
         "--until", type=date.fromisoformat, help="window end, exclusive (YYYY-MM-DD, Belgrade midnight)"
     )
+    rag = sub.add_parser("rag", help="the retrieval index over the owner's private sources")
+    rag_sub = rag.add_subparsers(dest="rag_command", required=True)
+    rag_index = rag_sub.add_parser("index", help="chunk, embed and store the sources (RAG_SOURCES_FILE)")
+    rag_index.add_argument("--dry-run", action="store_true", help="count only; no writes, no calls")
+    rag_index.add_argument("--force", action="store_true", help="delete even when the guard refuses")
+
     fit_parser = report_sub.add_parser("fit", help="the fit gate's sample and the shadow fit")
     fit_parser.add_argument(
         "--since", type=date.fromisoformat, required=True, help="window start (YYYY-MM-DD, Belgrade midnight)"
@@ -149,6 +161,45 @@ async def _test_message() -> int:
     print(f"sent, message_id {message['message_id']}")
     print(f"entities Telegram found: {entities} (expected: only the vacancy URL)")
     return 0
+
+
+async def _rag_index(
+    args: argparse.Namespace, engine: AsyncEngine, sessionmaker: async_sessionmaker[AsyncSession]
+) -> int:
+    settings = get_settings()
+    if settings.rag_sources_file is None:
+        print("RAG_SOURCES_FILE is not set: nothing to index", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(settings.rag_sources_file)
+    except SourcesError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    collected = collect(cfg)
+    embedder = None
+    provider = None
+    if not args.dry_run:
+        if settings.openai_api_key is None:
+            print("OPENAI_API_KEY is not set: embeddings need it (use --dry-run to count)", file=sys.stderr)
+            return 2
+        provider = OpenAIProvider(
+            settings.openai_api_key.get_secret_value(), timeout_seconds=settings.llm_timeout_seconds
+        )
+        embedder = Embedder(
+            provider, Ledger(sessionmaker), model=settings.rag_embed_model, cap_usd=settings.llm_daily_cap_usd
+        )
+    try:
+        report = await run_index(
+            engine, sessionmaker, collected, cfg, embedder, dry_run=args.dry_run, force=args.force
+        )
+    except IndexLocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        if provider is not None:
+            await provider.close()
+    print("\n".join(index_lines(report)))
+    return 1 if report.stopped or report.deletion_refused else 0
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -230,6 +281,8 @@ async def _run(args: argparse.Namespace) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             print("\n".join(fit_lines(built_fit)))
+        elif args.command == "rag" and args.rag_command == "index":
+            return await _rag_index(args, engine, sessionmaker)
         elif args.command == "bot" and args.bot_command == "run":
             return await _run_bot()
         elif args.command == "bot" and args.bot_command == "test-message":

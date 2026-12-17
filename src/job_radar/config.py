@@ -78,6 +78,15 @@ class Settings(BaseSettings):
     # handles); indexing runs on the host, so no container gets it. Nothing is indexed without it.
     rag_sources_file: Path | None = None
     rag_embed_model: str = "text-embedding-3-small"
+    # Retrieval (PR 19b): the row `rag eval` chose on 2026-12-17 (decisions.md); rerank costs one gpt-6-luna
+    # call per search. The eval set is private (questions and gold quotes from the owner's sources).
+    rag_strategy: str = "structure"
+    rag_method: str = "hybrid+rerank"
+    rag_rerank_model: str = "gpt-6-luna"
+    rag_eval_file: Path | None = None
+    # The eval's relevance judge labels every returned chunk; the check judge only the owner's blind sample.
+    rag_judge_model: str = "gpt-6-luna"
+    rag_judge_check_model: str = "gpt-6.1-sol"
 
     # Private data (past decisions, vacancy texts, labels). Never copied into the repo; unset in CI.
     private_dir: Path | None = None

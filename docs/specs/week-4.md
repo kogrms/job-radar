@@ -116,9 +116,12 @@ becomes repo week 5.
 - **Eval spend counts toward the day like any other spend.** Eval commands (`rag eval`, `letter eval`) take
   `--budget-usd`.
   - They print a cost preview first: an upper bound, since an agent's turn count is unknown.
-  - They stop at the budget or the cap.
-  - The preview warns that pipeline steps pause until 00:00 UTC once the day passes the cap; the owner raises
-    `LLM_DAILY_CAP_USD` for a large eval's day.
+  - They stop at the budget or at the eval share of the cap, whichever comes first.
+  - **The eval share.** An eval spends only while the day's total, pipeline included, stays under half of
+    `LLM_DAILY_CAP_USD` (`EVAL_CAP_SHARE`; its calls pass `cap × 0.5` to the on-demand check). The rest is the
+    pipeline's: the busiest pipeline day so far, a backfill, spent 45% of the $2 cap. The cap is not raised
+    for an eval; an eval that needs more is redesigned to fit, or spread over days (amended 2026-12-17 by
+    the owner).
 - **Cost per run.** `llm_calls` gains a nullable `letter_run_id`. Every call made on behalf of a run carries it:
   its turns, its query embeddings, its reranks and its prep. A run's cost is the sum of those rows.
 
@@ -290,28 +293,58 @@ the index after editing the CV), and masking names (plan week 4's recruiter-PII 
 **Hit rule.** A retrieved chunk hits a quote when its `[char_start, char_end)` covers at least half of the
 quote's range. Gold is defined on the source text, not on chunks, so both strategies are judged on the same gold.
 
+**Judged relevance** (amended 2026-12-17, after the first live run).
+- **Why.** The first run scored recall@5 of 0.30–0.45, but the gold was incomplete: a fact is restated in dozens
+  of application files, and correct chunks from files the quotes do not name counted as misses (checked by
+  hand on four questions). Quote gold alone measures the quotes, not retrieval.
+- **What.** A chunk states a fact when it hits one of the fact's gold quotes, *or* the judge says so. The judge
+  reads every chunk any row returns in its top 10 (the pool), once per question, and lists the facts the
+  passage states. Each fact is shown by the texts of its gold quotes; the passage is the chunk's `embed_text`
+  (what the reranker sees). One structured call per question and up to 15 passages; prompt and passages are
+  data, as in the reranker.
+- **Model: `gpt-6-luna`, checked.** Judging the pool with `gpt-6.1-sol` would cost ~$0.8, too close to the
+  eval share of the cap. So luna judges everything (~$0.05), and its labels are checked twice:
+  - **for free**, on the known positives: the report prints how many gold-quote facts the judge also marked;
+  - **by the owner**, blind: `rag judge-check` samples 40 judged pairs that no gold quote decides (half the
+    judge called stating a fact), has `gpt-6.1-sol` judge the same pairs (~$0.05), and writes a sheet with
+    the question, the facts and the passage, and no label. `rag judge-check --score SHEET` prints, for each
+    judge against the owner, the pairs with the same facts, per-fact agreement and Cohen's kappa.
+  - **If luna agrees with the owner clearly worse than sol** (kappa lower by more than 0.1, or under 0.6),
+    sol judges the pool instead, over two days if the share requires; the label file makes that resumable.
+- **The label file** (`judgments.jsonl` next to `RAG_EVAL_FILE`, private) keeps every label, keyed by the
+  question (text and fact wordings), the passage text, the judge model and the prompt version. A rerun pays
+  only for passages it has not seen; a changed question, passage, model or prompt is judged again. It holds
+  hashes, ids and fact numbers, no text.
+- **Order.** Free rows run and are judged first, rerank rows after, so a stop only ever cuts rerank rows. A row
+  with any unjudged chunk is partial and never chosen.
+- **Same vendor.** Judge, reranker and generator are all OpenAI models; the owner's blind check is the guard
+  against a shared bias, and the README says so.
+
 **Metrics.**
-- recall@5 and recall@10: the share of a question's gold facts found, averaged over questions;
-- MRR of the first hit;
+- recall@5 and recall@10: the share of a question's facts stated in the top k, averaged over questions;
+- precision@5: the share of the top 5 that state any fact (missing results count as misses);
+- MRR of the first chunk that states any fact;
 - next to them: the mean chunk length, and the mean tokens in the top 5. A strategy cannot win by returning
   larger chunks unseen.
 
 **Running it.**
-- `job-radar rag eval --budget-usd X` prints the 2 × 4 table and the cost.
-- Per-question results go to the private dir.
+- `job-radar rag eval --budget-usd X` prints the preview (upper bounds for search and rerank, and for judging
+  with an empty label file), then the 2 × 4 table, the judge's count on known positives, and the cost.
+- Per-question results (chunk ids, labels, metrics) go to the private dir.
 - Rerank rows run 3 times and show the mean and the range.
 
-**Default.**
-- **Simplicity order:** lexicographic on (method, then mean tokens in the top 5). The method order is
-  `vector`, `fts`, `hybrid`, `hybrid+rerank`. So between the two strategies of one method, the one returning
-  fewer tokens is simpler.
-- Rows are ranked by recall@5. Each row simpler than the top one is compared with it in a paired per-question
-  bootstrap. For rerank rows, the per-question value is the mean of the 3 runs.
-- The chosen row is the simplest one whose 95% interval of the per-question difference to the top row
-  includes 0, that is, not shown worse.
-- With 25 questions this will usually choose a simpler row; that is the intent. Only large differences are
-  claimed.
-- The table, the comparisons and the choice go to decisions.md, and later to the README.
+**Default** (amended 2026-12-17: by cost, replacing the simplicity rule).
+- The free rows (`vector`, `fts`, `hybrid`, both strategies) cost the same per query: nothing beyond the
+  query's embedding. The best of them by recall@5 wins outright; ties go to MRR, then to fewer tokens in the
+  top 5.
+- `hybrid+rerank` is paid on every query. Its best row is chosen only when it is shown better than the best
+  free row: the 95% interval of the per-question difference (paired bootstrap; for rerank rows the
+  per-question value is the mean of the 3 runs) lies above 0.
+- Why not the old rule (the simplest row not shown worse than the top): with 25 questions it picked
+  `fixed + vector` at 0.32 over `structure + hybrid` at 0.44, rows of equal cost, for noise alone. Among rows
+  of equal cost the best mean is the better bet; the interval guards only the one that costs money.
+- No default is chosen until both strategies have complete free rows.
+- The table, the comparison and the choice go to decisions.md, and later to the README.
 - `paths` filters the search to documents under given path prefixes, for example the screening bank in 19e.
 - **Partial index.** `search` and `rag eval` refuse while any chunk of the strategy lacks an embedding for the
   current model, which happens after a cap stop. The error names `rag index` as the fix. A search never
@@ -334,6 +367,11 @@ Recorded in decisions.md.
 - The loader rejects a quote that is missing, not unique, too long, or crossing a paragraph, and its message
   holds no quoted text.
 - A fake reranker pins that rerank only reorders the top 20.
+- A fake judge pins: each (question, passage) is judged once; a rerun reuses the label file and calls nothing;
+  a stop while judging keeps the paid labels and a rerun finishes the rest; free rows are judged before any
+  rerank call; judge labels only add to gold hits.
+- The blind check: the sample is half and half, seeded and shuffled; the sheet carries no label and passage
+  text cannot pose as an answer; kappa on a hand-computed case.
 - A search over a partially embedded strategy refuses.
 - A mutation check over the metric functions, the hit rule and the decision rule, run in a temporary copy of
   the repo, like every mutation check in this spec.

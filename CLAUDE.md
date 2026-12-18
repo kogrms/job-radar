@@ -67,6 +67,9 @@ Raw vacancy text is stored at collection time, always (lesson from week 0: close
   attempts") ships with a test that fails if the claim is false (PR 7 review: two such claims were untrue).
 - Mutation checks run on a temporary copy of the repo, never on the working tree; run the unmutated copy first as a
   baseline (two accidents on 2026-11-11, see `agent-log.md`). No ad-hoc shell loops that write files.
+- One test run per test database at a time. A mutation check, a reviewer's run and the suite each truncate the same
+  tables; run them one after another, or give the parallel one its own database (2026-12-17: a mutation check and
+  the 19c review overlapped on `job_radar_test`; both saw failures that were contention, see `agent-log.md`).
 - Local stack security baseline (checked 2026-11-11): every published port binds to 127.0.0.1; app containers get
   only the env vars they need (never the whole `.env`); app image runs as a non-root user; health endpoints return
   error class names only; Langfuse self sign-up is disabled; CI token is read-only and actions are pinned to SHAs.

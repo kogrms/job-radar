@@ -140,7 +140,8 @@ def test_out_of_credits_is_marked_in_the_ledger(db_url: str) -> None:
 
 
 def test_a_cancelled_call_keeps_its_estimate_as_spend(db_url: str) -> None:
-    """A hard timeout (or kill -9) mid-request: the provider may have billed it, so the estimate stays."""
+    """A hard timeout mid-request: the provider may have billed it, so the estimate stays, and the row says
+    the call was cancelled (19c review). A kill -9 cannot write that: its row stays `started`, same cost."""
 
     async def scenario(db: AsyncEngine) -> None:
         provider = FakeProvider(hang=asyncio.Event())
@@ -148,7 +149,7 @@ def test_a_cancelled_call_keeps_its_estimate_as_spend(db_url: str) -> None:
             async with asyncio.timeout(0.2):
                 await call(make_llm(db, provider))
         (row,) = await ledger_rows(db)
-        assert row.outcome == "started" and row.cost_usd > 0
+        assert row.outcome == "cancelled" and row.cost_usd > 0
         assert await Ledger(make_sessionmaker(db)).spent_today() == pytest.approx(row.cost_usd)
 
     check(db_url, scenario)

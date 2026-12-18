@@ -6,16 +6,20 @@ one retry with the problem attached; a second invalid answer is permanent. Provi
 the cost already spent in this call sequence attached, so a failed run still records its spend.
 """
 
+import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from job_radar.llm.ledger import CallTags, Ledger, LedgerError
 from job_radar.llm.pricing import cost_usd, estimate_tokens, estimate_usd
 from job_radar.llm.provider import (
+    FunctionCall,
+    FunctionOutput,
+    Item,
     LLMPermanentError,
     LLMTimeoutError,
     LLMTransientError,
@@ -23,6 +27,8 @@ from job_radar.llm.provider import (
     OutOfCreditsError,
     Provider,
     RawCompletion,
+    Tool,
+    Usage,
 )
 from job_radar.llm.tracing import NullTracer, Tracer
 
@@ -41,6 +47,41 @@ class Structured[S: BaseModel]:
 
 class InvalidOutputError(LLMPermanentError):
     """Two answers in a row failed validation."""
+
+
+# Agent turns (docs/specs/week-4.md, PR 19c, "The LLM layer"). No engine requeues an on-demand run, so a turn
+# retries transient errors itself: three attempts, waiting 2 s and then 8 s, or longer when the provider's
+# Retry-After asks (up to 60 s).
+TURN_ATTEMPTS = 3
+TURN_BACKOFF_SECONDS = (2.0, 8.0)
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+class TruncatedError(LLMPermanentError):
+    """A turn was cut off at max_output_tokens twice, the second time at double the limit."""
+
+
+@dataclass(frozen=True)
+class AgentTurn:
+    text: str
+    output: tuple[Item, ...]  # every output item in order, to send back next turn
+    tool_calls: tuple[FunctionCall, ...]
+    refusal: str | None
+    usage: Usage | None  # of the attempt that answered
+    cost_usd: float  # every attempt of the turn
+    attempts: int
+
+
+def item_text(item: Item) -> str:
+    """What an item adds to a prompt, for estimates and traces; encrypted reasoning counts as nothing (the
+    previous turn's reported usage already holds it)."""
+    if isinstance(item, Message):
+        return item.content
+    if isinstance(item, FunctionCall):
+        return item.name + item.arguments
+    if isinstance(item, FunctionOutput):
+        return item.output
+    return ""
 
 
 def _describe(exc: ValidationError) -> str:
@@ -127,6 +168,17 @@ class LLM:
                         reasoning_effort=reasoning_effort,
                         max_output_tokens=max_output_tokens,
                     )
+                except asyncio.CancelledError:
+                    # The request may have been billed: the row keeps its estimate, marked as cancelled.
+                    await self.ledger.finish(
+                        call_id,
+                        outcome="cancelled",
+                        cost_usd=estimate,
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        error_message="cancelled",
+                    )
+                    gen.finish(output=None, usage=None, cost_usd=estimate, error="cancelled", scores={})
+                    raise
                 except (LLMTransientError, LLMPermanentError) as exc:
                     outcome = (
                         "out_of_credits"
@@ -184,6 +236,170 @@ class LLM:
             exc.cost_usd = spent
             raise
         raise InvalidOutputError(f"invalid output after {MAX_ATTEMPTS} attempts: {problem}", cost_usd=spent)
+
+    async def agent_turn(
+        self,
+        *,
+        tags: CallTags,
+        model: str,
+        prompt_version: str,
+        instructions: str,
+        items: list[Item],
+        tools: list[Tool],
+        tool_choice: Literal["auto", "none"],
+        input_tokens: int,
+        reasoning_effort: str | None,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        cap_usd: float,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        before_attempt: Callable[[], Awaitable[None]] | None = None,
+    ) -> AgentTurn:
+        """One agent turn. Every attempt is one ledger row, written by the on-demand cap check (or
+        DailyCapReached). `input_tokens` is the caller's estimate of this turn's input.
+
+        - Transient errors (429, 5xx, timeouts) are retried, up to TURN_ATTEMPTS attempts; a timed-out attempt
+          bills its estimate. Out of credits is not retried.
+        - A turn cut off at max_output_tokens is retried once at double the limit (its row is `incomplete`);
+          a second cut raises TruncatedError.
+        - A refusal comes back in `refusal`, for the caller to decide.
+        - Cancelled mid-request (Ctrl-C), the attempt's row becomes `cancelled` and keeps its estimate.
+
+        `before_attempt` runs before every attempt (the letter agent's heartbeat, so a turn that retries for
+        minutes still shows it is alive; it may raise to stop the turn).
+
+        Raised errors carry `cost_usd`: what this turn spent before them."""
+        spent = 0.0
+        limit = max_output_tokens
+        truncated = False
+        transient = 0
+        attempt = 0
+        try:
+            while True:
+                attempt += 1
+                if before_attempt is not None:
+                    await before_attempt()
+                estimate = estimate_usd(model, input_tokens=input_tokens, output_tokens=limit)
+                call_id = await self.ledger.start_on_demand(
+                    tags,
+                    attempt=attempt,
+                    model=model,
+                    prompt_version=prompt_version,
+                    estimate_usd=estimate,
+                    cap_usd=cap_usd,
+                )
+                gen = self.tracer.generation(
+                    name=f"{tags.purpose}:{tags.role}",
+                    model=model,
+                    input={
+                        "instructions": instructions,
+                        "items": [f"{type(i).__name__}: {item_text(i)}" for i in items],
+                    },
+                    metadata={
+                        "letter_run_id": tags.letter_run_id,
+                        "attempt": attempt,
+                        "prompt_version": prompt_version,
+                    },
+                    parameters={
+                        "reasoning_effort": reasoning_effort or "default",
+                        "max_output_tokens": limit,
+                        "tool_choice": tool_choice,
+                    },
+                )
+                started = time.monotonic()
+                try:
+                    raw = await self.provider.turn(
+                        model=model,
+                        instructions=instructions,
+                        items=items,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        reasoning_effort=reasoning_effort,
+                        max_output_tokens=limit,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except asyncio.CancelledError:
+                    spent += estimate
+                    await self.ledger.finish(
+                        call_id,
+                        outcome="cancelled",
+                        cost_usd=estimate,
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        error_message="cancelled",
+                    )
+                    gen.finish(output=None, usage=None, cost_usd=estimate, error="cancelled", scores={})
+                    raise
+                except (LLMTransientError, LLMPermanentError) as exc:
+                    outcome = (
+                        "out_of_credits"
+                        if isinstance(exc, OutOfCreditsError)
+                        else "transient_error"
+                        if isinstance(exc, LLMTransientError)
+                        else "permanent_error"
+                    )
+                    billed = estimate if isinstance(exc, LLMTimeoutError) else 0.0
+                    spent += billed
+                    await self.ledger.finish(
+                        call_id,
+                        outcome=outcome,
+                        cost_usd=billed,
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        error_message=str(exc),
+                    )
+                    gen.finish(output=None, usage=None, cost_usd=billed, error=str(exc), scores={})
+                    if isinstance(exc, LLMTransientError) and not isinstance(exc, OutOfCreditsError):
+                        transient += 1
+                        if transient < TURN_ATTEMPTS:
+                            wait = TURN_BACKOFF_SECONDS[transient - 1]
+                            if exc.retry_after is not None:
+                                wait = max(wait, min(exc.retry_after, MAX_RETRY_AFTER_SECONDS))
+                            await sleep(wait)
+                            continue
+                    exc.cost_usd = spent
+                    raise
+                latency = int((time.monotonic() - started) * 1000)
+                cost = cost_usd(model, raw.usage) if raw.usage else estimate
+                spent += cost
+                outcome = "refusal" if raw.refusal else "incomplete" if raw.incomplete else "ok"
+                await self.ledger.finish(
+                    call_id,
+                    outcome=outcome,
+                    cost_usd=cost,
+                    usage=raw.usage,
+                    latency_ms=latency,
+                    response_model=raw.response_model,
+                    request_id=raw.request_id,
+                    error_message=raw.refusal or raw.incomplete,
+                )
+                gen.finish(
+                    output=raw.refusal or raw.text or [item_text(c) for c in raw.tool_calls],
+                    usage=raw.usage,
+                    cost_usd=cost,
+                    error=raw.refusal or raw.incomplete,
+                    scores={"retry": float(attempt > 1)},
+                )
+                if raw.incomplete == "max_output_tokens" and not truncated:
+                    truncated = True
+                    limit *= 2
+                    continue
+                if raw.incomplete == "max_output_tokens":
+                    raise TruncatedError(
+                        f"the turn was cut off twice, at {limit} output tokens", cost_usd=spent
+                    )
+                if raw.incomplete:
+                    raise LLMPermanentError(f"the turn stopped early: {raw.incomplete}", cost_usd=spent)
+                return AgentTurn(
+                    text=raw.text,
+                    output=raw.output,
+                    tool_calls=raw.tool_calls,
+                    refusal=raw.refusal,
+                    usage=raw.usage,
+                    cost_usd=spent,
+                    attempts=attempt,
+                )
+        except LedgerError as exc:
+            exc.cost_usd = spent
+            raise
 
     @staticmethod
     def _validate(

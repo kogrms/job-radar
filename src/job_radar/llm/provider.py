@@ -6,7 +6,7 @@ costly step through the budget gate (the ledger records it).
 """
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -25,6 +25,64 @@ class Usage:
 class Message:
     role: Literal["user", "assistant"]
     content: str
+
+
+# Agent turns (docs/specs/week-4.md, PR 19c) carry the Responses API's other item types as well. With
+# `store=False` the provider keeps nothing between turns, so every item of earlier turns is sent again.
+
+
+@dataclass(frozen=True)
+class FunctionCall:
+    """A tool call the model made, sent back as it came."""
+
+    call_id: str
+    name: str
+    arguments: str  # JSON text
+
+
+@dataclass(frozen=True)
+class FunctionOutput:
+    """What a tool returned for a call."""
+
+    call_id: str
+    output: str
+
+
+@dataclass(frozen=True)
+class Reasoning:
+    """A reasoning item. Its content is encrypted (`store=False`); it is passed back on every later turn,
+    so the model keeps its own reasoning between tool calls."""
+
+    id: str
+    encrypted_content: str | None
+    summary: tuple[str, ...] = ()
+
+
+Item = Message | FunctionCall | FunctionOutput | Reasoning
+
+
+@dataclass(frozen=True)
+class Tool:
+    """A function tool with a strict JSON schema for its arguments."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RawTurn:
+    """One agent turn before any check: the text, the tool calls, and every output item in order (to send
+    back next turn). `incomplete` names why generation stopped early, if it did."""
+
+    text: str
+    output: tuple[Item, ...]
+    tool_calls: tuple[FunctionCall, ...]
+    refusal: str | None
+    incomplete: str | None
+    usage: Usage | None
+    response_model: str | None
+    request_id: str | None
 
 
 @dataclass(frozen=True)
@@ -51,7 +109,13 @@ class Embeddings:
 
 
 class LLMTransientError(TransientStepError):
-    pass
+    """`retry_after`: seconds the provider asked to wait (its `Retry-After`), if it said."""
+
+    def __init__(
+        self, message: str, *, cost_usd: float | None = None, retry_after: float | None = None
+    ) -> None:
+        super().__init__(message, cost_usd=cost_usd)
+        self.retry_after = retry_after
 
 
 class LLMPermanentError(PermanentStepError):
@@ -81,6 +145,23 @@ class Provider(Protocol):
         max_output_tokens: int,
     ) -> RawCompletion:
         """One request, no retries. Raise LLMTransientError / LLMPermanentError / OutOfCreditsError."""
+        ...
+
+    async def turn(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        items: list[Item],
+        tools: list[Tool],
+        tool_choice: Literal["auto", "none"],
+        reasoning_effort: str | None,
+        max_output_tokens: int,
+        timeout_seconds: float,
+    ) -> RawTurn:
+        """One agent turn, no retries, at most one tool call (`parallel_tool_calls=false`). `tool_choice`
+        "none" keeps the tools declared, since earlier turns hold calls to them, but lets the model call none.
+        Errors as for `complete`."""
         ...
 
     async def embed(self, *, model: str, texts: list[str]) -> Embeddings:

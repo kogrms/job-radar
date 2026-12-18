@@ -42,12 +42,14 @@ class DailyCapReached(Exception):
 
 @dataclass(frozen=True)
 class CallTags:
-    """Who spends: the step (or "eval:<step>"), its run and vacancy if any, primary or shadow."""
+    """Who spends: the step (or "eval:<step>"), its run and vacancy if any, primary or shadow; a letter
+    run's turns, searches and reranks carry the run."""
 
     purpose: str
     role: str = "primary"
     step_run_id: int | None = None
     vacancy_id: int | None = None
+    letter_run_id: int | None = None
 
 
 class Ledger:
@@ -111,6 +113,7 @@ class Ledger:
             role=tags.role,
             step_run_id=tags.step_run_id,
             vacancy_id=tags.vacancy_id,
+            letter_run_id=tags.letter_run_id,
             attempt=attempt,
             model=model,
             prompt_version=prompt_version,

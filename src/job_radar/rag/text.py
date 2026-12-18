@@ -177,6 +177,17 @@ def mask(text: str, owner_handles: tuple[str, ...] = ()) -> Masked:
     return Masked(out, counts)
 
 
+def contacts(text: str) -> list[str]:
+    """The emails and phone numbers `mask` would replace, as they appear in `text` (the letter checks use it
+    to tell a vacancy's own contact from a leaked one)."""
+    found = [m.group(0) for m in _EMAIL.finditer(text)]
+    for m in _PHONE.finditer(text):
+        end = _phone_end(m.group(0), text[max(0, m.start() - 8) : m.start()])
+        if end is not None:
+            found.append(m.group(0)[:end])
+    return found
+
+
 def residual_counts(masked: str, owner_handles: tuple[str, ...] = ()) -> Counter[str]:
     """What the masker may have missed, as counts only (never the matches): `@` before a word character
     (decorator lines in code fences excepted), runs of 9+ digits, and Telegram / LinkedIn links other than

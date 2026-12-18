@@ -54,6 +54,9 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 "src/job_radar/eligibility/rules.py" = ["RUF001"]
 # Russian stop words for full-text search (the corpus mixes Russian and English).
 "src/job_radar/rag/search.py" = ["RUF001"]
+# The letter checks match ×, dashes, typographic quotes and Cyrillic on purpose.
+"src/job_radar/letters/checks.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_letter_checks.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
 strict = true

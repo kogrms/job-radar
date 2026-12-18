@@ -84,6 +84,13 @@ class Settings(BaseSettings):
     rag_method: str = "hybrid+rerank"
     rag_rerank_model: str = "gpt-6-luna"
     rag_eval_file: Path | None = None
+    # The letter agent (PR 19c). LETTER_MODEL is interim until the letter eval (19d) chooses. The owner's own
+    # letter rules are a private file; without it the agent uses only the generic rules in the repo prompt.
+    letter_model: str = "gpt-6-luna"
+    letter_reasoning_effort: str | None = "medium"
+    letter_max_output_tokens: int = 4000  # per turn; a turn cut off is retried once at double
+    letter_timeout_seconds: float = 180  # per turn attempt: a reasoning turn can outlast LLM_TIMEOUT_SECONDS
+    letter_rules_file: Path | None = None
     # The eval's relevance judge labels every returned chunk; the check judge only the owner's blind sample.
     rag_judge_model: str = "gpt-6-luna"
     rag_judge_check_model: str = "gpt-6.1-sol"

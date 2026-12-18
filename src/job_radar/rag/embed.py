@@ -1,5 +1,6 @@
 """Embedding batches through the ledger and the on-demand cap check (docs/specs/week-4.md, "Spending")."""
 
+import asyncio
 import time
 from dataclasses import dataclass
 
@@ -24,6 +25,7 @@ class Embedder:
     model: str
     cap_usd: float
     purpose: str = "rag:embed"
+    letter_run_id: int | None = None  # a letter run's searches carry the run
     made: int = 0
     cost_usd: float = 0.0
 
@@ -38,7 +40,7 @@ class Embedder:
                 self.model, input_tokens=sum(estimate_tokens(t) for t in batch), output_tokens=0
             )
             call_id = await self.ledger.start_on_demand(
-                CallTags(self.purpose),
+                CallTags(self.purpose, letter_run_id=self.letter_run_id),
                 attempt=1,
                 model=self.model,
                 prompt_version=None,
@@ -48,6 +50,16 @@ class Embedder:
             started = time.monotonic()
             try:
                 result = await self.provider.embed(model=self.model, texts=batch)
+            except asyncio.CancelledError:
+                self.cost_usd += estimate
+                await self.ledger.finish(
+                    call_id,
+                    outcome="cancelled",
+                    cost_usd=estimate,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    error_message="cancelled",
+                )
+                raise
             except (LLMTransientError, LLMPermanentError) as exc:
                 outcome = (
                     "out_of_credits"

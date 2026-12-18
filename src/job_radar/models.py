@@ -39,6 +39,8 @@ LLM_CALL_OUTCOMES = (
     "transient_error",
     "permanent_error",
     "out_of_credits",  # the provider says the prepaid balance is empty: the budget gate pauses LLM steps
+    "incomplete",  # an agent turn cut off at max_output_tokens (retried once with the limit doubled)
+    "cancelled",  # cancelled mid-request (Ctrl-C, a step's hard timeout): the row keeps its estimate as cost
 )
 LLM_CALL_ROLES = ("primary", "shadow")
 NOTIFICATION_KINDS = ("filtered", "sample", "fit_sample", "summary")
@@ -50,6 +52,19 @@ SKIP_REASONS_HUMAN = ("location", "stack", "seniority", "company", "other")
 
 
 RAG_STRATEGIES = ("fixed", "structure")
+LETTER_RUN_STATUSES = ("running", "done", "invalid", "failed", "cancelled")
+# Why a run failed (docs/specs/week-4.md, PR 19c, "Status transitions").
+LETTER_ERROR_CLASSES = (
+    "provider_error",  # a permanent provider error
+    "refusal",
+    "out_of_credits",
+    "daily_cap",
+    "retries_exhausted",  # transient errors (429, 5xx, timeouts) on every attempt of a turn
+    "truncated",  # a turn cut off twice, the second time at double the limit
+    "ledger",  # the ledger could not be written
+    "interrupted",  # no heartbeat for 10 minutes: set by the sweep
+    "internal",  # an unexpected error (a bug, a database error): recorded, then raised
+)
 
 
 class Base(DeclarativeBase):
@@ -220,6 +235,7 @@ class LLMCall(Base):
         CheckConstraint("cost_usd >= 0", name="cost_non_negative"),
         Index("ix_llm_calls_created_at", "created_at"),
         Index("ix_llm_calls_step_run", "step_run_id"),
+        Index("ix_llm_calls_letter_run", "letter_run_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
@@ -228,6 +244,8 @@ class LLMCall(Base):
     purpose: Mapped[str] = mapped_column(String(64))  # step name, or "eval:<step>" for eval scripts
     step_run_id: Mapped[int | None] = mapped_column(ForeignKey("step_runs.id"))
     vacancy_id: Mapped[int | None] = mapped_column(ForeignKey("vacancies.id"))
+    # A letter run's turns, query embeddings and reranks carry it: the run's cost is their sum.
+    letter_run_id: Mapped[int | None] = mapped_column(ForeignKey("letter_runs.id"))
     role: Mapped[str] = mapped_column(String(16))
     attempt: Mapped[int] = mapped_column()  # 1, or 2 for the retry with the validation error attached
     model: Mapped[str] = mapped_column(String(64))  # as requested (prices are keyed by it)
@@ -476,3 +494,39 @@ class RagEmbedding(Base):
     embed_sha: Mapped[str] = mapped_column(String(64), primary_key=True)
     embedding: Mapped[list[float]] = mapped_column(Vector())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class LetterRun(Base):
+    """One run of the letter agent (docs/specs/week-4.md, PR 19c). The evidence texts the run saw are stored,
+    so a later re-index cannot change what the judge or the owner reads. Terminal writes are conditional on
+    `status = 'running'`: a late result cannot overwrite a run the sweep has already failed."""
+
+    __tablename__ = "letter_runs"
+    __table_args__ = (
+        CheckConstraint(f"status IN {LETTER_RUN_STATUSES!r}", name="status_known"),
+        CheckConstraint(
+            f"error_class IS NULL OR error_class IN {LETTER_ERROR_CLASSES!r}", name="error_class_known"
+        ),
+        CheckConstraint("status != 'failed' OR error_class IS NOT NULL", name="failed_has_class"),
+        CheckConstraint("status != 'done' OR text IS NOT NULL", name="done_has_text"),
+        Index("ix_letter_runs_vacancy", "vacancy_id"),
+        Index("ix_letter_runs_running", "heartbeat_at", postgresql_where=text("status = 'running'")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"))
+    status: Mapped[str] = mapped_column(String(16))
+    model: Mapped[str] = mapped_column(String(64))
+    prompt_version: Mapped[str] = mapped_column(String(64))
+    retrieval: Mapped[dict[str, Any]] = mapped_column(JSONB)  # strategy, method, k
+    # Each search: its query, and per returned chunk the id, embed_sha and text.
+    searches: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    first_text: Mapped[str | None] = mapped_column(Text)  # the final text before any repair
+    text: Mapped[str | None] = mapped_column(Text)  # with [c:ID] markers
+    stripped_text: Mapped[str | None] = mapped_column(Text)
+    citations: Mapped[list[int] | None] = mapped_column(JSONB)  # the chunk ids the text cites
+    error_class: Mapped[str | None] = mapped_column(String(32))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

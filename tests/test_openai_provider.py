@@ -203,3 +203,135 @@ async def test_embedding_errors_are_classified_like_completions() -> None:
     bad = {"error": {"message": "boom", "type": "x", "code": "invalid_request_error", "param": None}}
     with pytest.raises(LLMPermanentError):
         await provider(Recorder(400, bad)).embed(model="text-embedding-3-small", texts=["a"])
+
+
+# -- agent turns (docs/specs/week-4.md, PR 19c) -------------------------------------------------------------
+
+
+def tool_turn_json(**extra: Any) -> dict[str, Any]:
+    return response_json(
+        output=[
+            {
+                "type": "reasoning",
+                "id": "rs_9",
+                "summary": [{"type": "summary_text", "text": "plan"}],
+                "encrypted_content": "ENC==",
+            },
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_7",
+                "name": "search_evidence",
+                "arguments": '{"query": "react"}',
+                "status": "completed",
+            },
+        ],
+        **extra,
+    )
+
+
+async def turn(p: OpenAIProvider, *, tools: bool = True, tool_choice: str = "auto") -> Any:
+    from job_radar.letters.prompt import SEARCH_TOOL
+    from job_radar.llm.provider import FunctionCall, FunctionOutput, Reasoning
+
+    return await p.turn(
+        model="gpt-6-luna",
+        instructions="write",
+        items=[
+            Message("user", "vacancy"),
+            Reasoning("rs_1", "OLD==", ("earlier",)),
+            FunctionCall("call_1", "search_evidence", '{"query": "python"}'),
+            FunctionOutput("call_1", "<results/>"),
+            Message("assistant", "draft"),
+        ],
+        tools=[SEARCH_TOOL] if tools else [],
+        tool_choice=tool_choice,  # type: ignore[arg-type]
+        reasoning_effort="medium",
+        max_output_tokens=4000,
+        timeout_seconds=7,
+    )
+
+
+async def test_an_agent_turn_sends_every_item_back_and_reads_the_call() -> None:
+    handler = Recorder(200, tool_turn_json(), {"x-request-id": "req_t"})
+    raw = await turn(provider(handler))
+    sent = json.loads(handler.requests[0].content)
+    assert sent["store"] is False and sent["include"] == ["reasoning.encrypted_content"]
+    assert sent["parallel_tool_calls"] is False and sent["tool_choice"] == "auto"
+    (tool,) = sent["tools"]
+    assert (tool["type"], tool["name"], tool["strict"]) == ("function", "search_evidence", True)
+    assert tool["parameters"]["additionalProperties"] is False
+    assert sent["input"] == [
+        {"role": "user", "content": "vacancy"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "earlier"}],
+            "encrypted_content": "OLD==",
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "search_evidence",
+            "arguments": '{"query": "python"}',
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": "<results/>"},
+        {"role": "assistant", "content": "draft"},
+    ]
+    from job_radar.llm.provider import FunctionCall, Reasoning
+
+    call = FunctionCall("call_7", "search_evidence", '{"query": "react"}')
+    assert raw.tool_calls == (call,) and raw.text == ""
+    assert raw.output == (Reasoning("rs_9", "ENC==", ("plan",)), call)
+    assert raw.request_id == "req_t" and raw.usage is not None and raw.usage.input_tokens == 1200
+
+
+async def test_tools_can_be_switched_off_without_dropping_their_declaration() -> None:
+    handler = Recorder(
+        200, response_json(content=[{"type": "output_text", "text": "Line.", "annotations": []}])
+    )
+    raw = await turn(provider(handler), tool_choice="none")
+    sent = json.loads(handler.requests[0].content)
+    assert sent["tool_choice"] == "none" and sent["tools"]  # earlier calls still name the tool
+    from job_radar.llm.provider import Message as Msg
+
+    assert raw.text == "Line." and raw.output[-1] == Msg("assistant", "Line.") and raw.tool_calls == ()
+    bare = Recorder(200, response_json(content=[{"type": "output_text", "text": "x", "annotations": []}]))
+    await turn(provider(bare), tools=False)
+    sent = json.loads(bare.requests[0].content)
+    assert "tools" not in sent and "tool_choice" not in sent and "parallel_tool_calls" not in sent
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"retry-after": "7"}, 7.0),
+        ({"retry-after-ms": "1500"}, 1.5),
+        ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ({}, None),
+    ],
+)
+async def test_a_429_carries_the_providers_retry_after(
+    headers: dict[str, str], expected: float | None
+) -> None:
+    handler = Recorder(
+        429, {"error": {"message": "slow down", "type": "x", "code": "rate_limit_exceeded"}}, headers
+    )
+    with pytest.raises(LLMTransientError) as err:
+        await turn(provider(handler))
+    assert err.value.retry_after == expected
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (
+            {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+            "max_output_tokens",
+        ),
+        ({"status": "failed", "error": {"code": "server_error", "message": "boom"}}, "failed: boom"),
+    ],
+)
+async def test_a_cut_or_failed_turn_is_reported(extra: dict[str, Any], expected: str) -> None:
+    raw = await turn(provider(Recorder(200, tool_turn_json(**extra))))
+    assert raw.incomplete == expected

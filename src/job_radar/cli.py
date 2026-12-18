@@ -1,5 +1,5 @@
 """Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`,
-`report recall | fit`, `rag index | search | eval | judge-check`."""
+`report recall | fit`, `rag index | search | eval | judge-check`, `letter VACANCY_ID`."""
 
 import argparse
 import asyncio
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
 from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
+from job_radar.letters.agent import LetterAgent, LetterRefused, run_cost, sweep
 from job_radar.llm.ledger import DailyCapReached, Ledger
 from job_radar.llm.openai_provider import OpenAIProvider
 from job_radar.models import NOTIFICATION_STATUSES, RAG_STRATEGIES
@@ -106,6 +107,9 @@ def _parser() -> argparse.ArgumentParser:
     recall_parser.add_argument(
         "--until", type=date.fromisoformat, help="window end, exclusive (YYYY-MM-DD, Belgrade midnight)"
     )
+    letter = sub.add_parser("letter", help="draft a cover letter for a vacancy, every fact line cited")
+    letter.add_argument("vacancy_id", type=_positive)
+
     rag = sub.add_parser("rag", help="the retrieval index over the owner's private sources")
     rag_sub = rag.add_subparsers(dest="rag_command", required=True)
     rag_index = rag_sub.add_parser("index", help="chunk, embed and store the sources (RAG_SOURCES_FILE)")
@@ -438,6 +442,71 @@ async def _rag_judge_check(args: argparse.Namespace, sessionmaker: async_session
     return 0
 
 
+async def _letter(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    rules = ""
+    if settings.letter_rules_file is not None:
+        try:
+            rules = settings.letter_rules_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"LETTER_RULES_FILE cannot be read ({type(exc).__name__})", file=sys.stderr)
+            return 2
+    swept = await sweep(sessionmaker)
+    if swept:
+        print(f"{swept} letter runs had no heartbeat for 10 minutes: marked failed (interrupted)")
+    llm = make_llm(settings, sessionmaker)
+    if llm is None:
+        print("OPENAI_API_KEY is not set", file=sys.stderr)
+        return 2
+    agent = LetterAgent(
+        sessionmaker,
+        llm,
+        model=settings.letter_model,
+        embed_model=settings.rag_embed_model,
+        strategy=settings.rag_strategy,
+        method=settings.rag_method,
+        rerank_model=settings.rag_rerank_model,
+        cap_usd=settings.llm_daily_cap_usd,
+        rules=rules,
+        timeout_seconds=settings.letter_timeout_seconds,
+        reasoning_effort=settings.letter_reasoning_effort,
+        max_output_tokens=settings.letter_max_output_tokens,
+    )
+    task = asyncio.create_task(agent.run(args.vacancy_id))
+    loop = asyncio.get_running_loop()
+
+    def on_ctrl_c() -> None:
+        # The first Ctrl-C cancels the run, which marks itself cancelled; a second one stops the process.
+        task.cancel()
+        loop.remove_signal_handler(signal.SIGINT)
+
+    loop.add_signal_handler(signal.SIGINT, on_ctrl_c)
+    try:
+        result = await task
+    except LetterRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if not task.cancelled() or (current is not None and current.cancelling()):
+            raise  # cancelled from outside, not by Ctrl-C
+        cost = await run_cost(sessionmaker, agent.run_id) if agent.run_id else 0.0
+        print(f"letter run {agent.run_id} cancelled; it spent ${cost:.4f}", file=sys.stderr)
+        return 130
+    finally:
+        loop.remove_signal_handler(signal.SIGINT)
+        await llm.close()
+    print(
+        f"letter run {result.run_id}: {result.status}; {result.searches} searches; ${result.cost_usd:.4f}"
+        + (f"; {result.error_class}: {result.error}" if result.error_class else "")
+    )
+    if result.text:
+        print("\n" + result.text)
+    for error in result.errors:
+        print(f"check: {error}")
+    return 0 if result.status == "done" else 1
+
+
 async def _run(args: argparse.Namespace) -> int:
     settings = get_settings()
     engine = make_engine(settings.database_url)
@@ -517,6 +586,8 @@ async def _run(args: argparse.Namespace) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             print("\n".join(fit_lines(built_fit)))
+        elif args.command == "letter":
+            return await _letter(args, sessionmaker)
         elif args.command == "rag" and args.rag_command == "index":
             return await _rag_index(args, engine, sessionmaker)
         elif args.command == "rag" and args.rag_command == "search":

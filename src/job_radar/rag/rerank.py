@@ -65,13 +65,14 @@ class LLMReranker:
     purpose: str = "rag:rerank"
     reasoning_effort: str | None = "low"
     max_output_tokens: int = 2000
+    letter_run_id: int | None = None  # a letter run's searches carry the run
     cost_usd: float = 0.0
     calls: int = 0
 
     async def scores(self, question: str, passages: list[str]) -> list[int]:
         try:
             result = await self.llm.structured(
-                tags=CallTags(self.purpose),
+                tags=CallTags(self.purpose, letter_run_id=self.letter_run_id),
                 model=self.model,
                 prompt_version=PROMPT_VERSION,
                 instructions=INSTRUCTIONS,

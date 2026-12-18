@@ -395,7 +395,8 @@ checks the citations before the letter is stored.
   A turn retried after a timeout therefore has up to three rows.
 - **Transient errors.** `agent_turn` retries 429, 5xx and timeouts itself, because no engine requeues an
   on-demand run.
-  - Three attempts, with backoff of 2, 8 and 30 s; `Retry-After` is honoured up to 60 s.
+  - Three attempts, waiting 2 s and then 8 s between them; `Retry-After` is honoured up to 60 s. (Draft 4
+    listed "2, 8 and 30 s" next to three attempts; three attempts have two waits. Amended 2026-12-17.)
   - A timed-out attempt bills the ledger's estimate, as today: at most three estimates per turn.
   - The turn timeout is its own setting, `LETTER_TIMEOUT_SECONDS` (default 180), because a reasoning turn
     can outlast the pipeline's 60 s.
@@ -495,6 +496,44 @@ checks the citations before the letter is stored.
 - A search with no results: returned as such to the model.
 - A vacancy text over 20,000 characters: cut, with a marker.
 - A Russian vacancy gets a Russian letter.
+
+**Amended in implementation (2026-12-17).**
+- **"Without tools" is `tool_choice: none`.** The tool stays declared, because earlier turns hold calls to it;
+  the model can call nothing. A call made anyway is answered "no searches left", never left unanswered: an
+  unanswered call makes the next request invalid.
+- **Search failures.**
+  - A failed rerank falls back to the fused order; the search records a note.
+  - A failed query embedding goes back to the model as an error output, which counts as a search.
+  - The daily cap and an empty balance end the run.
+- **`error_class` is its own column**, next to `error`:
+  `provider_error`, `refusal`, `out_of_credits`, `daily_cap`, `retries_exhausted`, `truncated`, `ledger`,
+  `interrupted`, `internal`. A turn that stops early for any reason other than `max_output_tokens` is a `provider_error`.
+- **The heartbeat is written before every attempt of a turn**, not only at its start, so a turn retrying for
+  minutes is not swept.
+- **A lost heartbeat stops the run.** A heartbeat or a search record that finds the run no longer `running`
+  (the sweep failed it) ends the run before any further call; nothing more is written.
+- **An unexpected error** (a bug, a database error) marks the run `failed` with class `internal`, then
+  surfaces; the sweep stays the backstop if the database itself is down.
+- **Cancelled calls are marked.** A query embedding or a rerank cancelled by Ctrl-C keeps its estimate and
+  is marked `cancelled`, like a turn. The first Ctrl-C cancels the run; a second stops the process.
+- **The model reads a chunk's `embed_text`**, with its heading path and, for a table row, the header. The
+  stored evidence and the numbers check use the same text.
+- **Numbers.**
+  - A magnitude is part of the token: K, M, B, тыс, млн, млрд. So `2.5K` never matches `2.5M`.
+  - Thousands groups are one number: `1,000` is `1000`.
+  - A number written without a suffix also matches the same number with one, so "6.5 times" matches
+    `6.5×`. With a suffix, the suffix must match.
+  - Numbers in the vacancy's title and company count as the vacancy's.
+  - Known limit (card 0017): a number from the vacancy passes in any line, so an injected "10 years of
+    Rust" taken from the vacancy passes the hard checks. 19d's judge must catch it.
+- **Markers go at the end of the line**, after its final punctuation; a marker elsewhere fails the check.
+- **Retrieval** uses 19b's choice (`structure + hybrid+rerank`), replacing the interim default.
+- **Settings:**
+  - `LETTER_MODEL` (`gpt-6-luna`);
+  - `LETTER_REASONING_EFFORT` (`medium`);
+  - `LETTER_MAX_OUTPUT_TOKENS` (4000 per turn, doubled once on a cut);
+  - `LETTER_TIMEOUT_SECONDS` (180);
+  - `LETTER_RULES_FILE`.
 
 **Out of scope:** choosing which CV file to attach, a bot button, and LangGraph (week 5).
 

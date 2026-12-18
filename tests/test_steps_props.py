@@ -116,7 +116,7 @@ def test_any_interleaving_of_fetches_crashes_and_drains_converges(db_url: str, o
                 await conn.execute(
                     text(
                         "TRUNCATE decision_events, notification_sends, notifications, llm_calls, step_runs,"
-                        " vacancy_events, vacancies, boards RESTART IDENTITY"
+                        " vacancy_events, vacancies, boards RESTART IDENTITY CASCADE"
                     )
                 )
             chain = [FakeStep("fa"), FakeStep("fb")]

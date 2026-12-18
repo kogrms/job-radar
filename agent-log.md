@@ -36,6 +36,7 @@ the review) are not escapes.
 | 2026-12-17 | 19a the RAG index | Sonnet 5.5 | 8 groups (14 surviving mutants in one) | 5 | 2 | 1 | 0 | 0 known |
 | 2026-12-17 | 19b retrieval and its eval | Sonnet 5.5 | 7 groups (20 surviving mutants in one) | 3 | 1 | 3 | 0 | 0 known |
 | 2026-12-17 | 19b rework: judge, labels, blind check | Sonnet 5.5 | 8 groups (8 surviving mutants in one) | 2 | 1 | 5 | 0 | 0 known |
+| 2026-12-17 | 19c the letter agent | Sonnet 5.5 | 9 groups (11 surviving mutants in one) | 4 | 1 | 3 | 1 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -1017,3 +1018,33 @@ for the free rows and 0.92-0.96 for rerank; the judge marked 51 of 52 gold-quote
 owner fixed q17, whose only fact was a duty line rather than the job itself; the choice then moved from
 `fixed + vector` to `structure + hybrid+rerank` (interval [+0.02, +0.24]). Rerank and judge are the same
 model, so the blind check decides whether that gain is real.
+
+## 2026-12-17 — PR 19c review (the letter agent; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Nothing blocking: no false pass in the specified checks, the state machine's conditional writes held, every
+call carried the run's id. The reviewer ran the tests and 38 mutants in its own copy with its own database,
+with no OpenAI call and no live database.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | An unexpected error (a bug, a database error) left the run `running` until a later command swept it | **Real** | Marked `failed` with class `internal`, then raised; tested |
+| 2 | The heartbeat was written only at a turn's start; a turn retrying for 12+ minutes could be swept while alive | **Real** | Written before every attempt (`agent_turn(before_attempt=...)`); tested that a retry refreshes it and that a swept run stops before the retry |
+| 3 | Numbers ignored magnitudes and thousands groups: "2.5K" passed against "2.5M", "1000" failed against "1,000" | **Real** | K/M/B/тыс/млн/млрд are part of the token; `,ddd` groups are thousands; tested |
+| 4 | A marker inside the line passed when another marker ended it | **Real** | Any marker outside the trailing group fails |
+| 5 | Cancelling a query embedding or a rerank left its ledger row `started` | NIT | Marked `cancelled` with its estimate; a second Ctrl-C now stops the process |
+| 6 | A number from the vacancy passes in any line, so an injected "10 years of Rust" echoing the vacancy passes the hard checks | Design | Kept: the check cannot tell the employer's number from a claim. Card 0017 for 19d's judge; pinned by a test named as a known limit |
+| 7 | Numbers in the vacancy's title were not the vacancy's | NIT | Title and company join the vacancy text for the checks |
+| 8 | Whether the API accepts id-less function calls after a reasoning item was unverified | False alarm | The live smoke run's turns did exactly that and were accepted |
+| 9 | 11 surviving mutants: the 8 s wait, the per-turn input estimate, the sweep's 10 minutes, the turn heartbeat, out of credits in a search, the search record's lost-run stop, the shield on the cancelled write, a lookbehind, the provider's cut and failed turns | Test gap | A test each, except the shield (a second cancel during the write; NIT) |
+
+**The implementer's mistake: two test runs on one database.** The first mutation check and the review ran
+against `job_radar_test` together. Both saw failures that were contention: one test failed on the
+implementer's side and passed alone; the reviewer saw an index lock and random failures. The first
+mutation results were discarded and the check rerun alone. Rule added to CLAUDE.md: one test run per test
+database at a time.
+
+Mutation check after the fixes, alone on the test database, baseline first: 61 mutants over the hard checks,
+the loop, the turn's retries, the provider and the CLI cap, 60 killed. The survivor is equivalent: dropping
+the lost-run stop in the search record changes nothing observable, because the next heartbeat (before any
+spend) stops the run anyway. Full suite: 1,021 passed, 1 skipped (the live smoke test). Injection smoke test against `gpt-6-luna`: 5 of 5
+passed, $0.0028 (decisions.md).

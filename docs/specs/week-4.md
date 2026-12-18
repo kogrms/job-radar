@@ -667,6 +667,58 @@ The choice of `LETTER_MODEL` goes to decisions.md: the final rate first, then co
 - The frozen list is used as is: a vacancy added to the pool later does not enter.
 - A mutation check over the rate and the bootstrap.
 
+**Amended in implementation (2026-12-18).**
+- **Commands.** `letter VACANCY_ID` became `letter write VACANCY_ID`, so that `letter pool`, `letter eval` and
+  `letter judge-check` can sit beside it.
+- **The list.**
+  - `letter pool` shows the proposed list; `--freeze` writes it to `vacancies.json` in `LETTER_EVAL_DIR`, once.
+  - `--exclude ID` leaves out a vacancy the owner rejects; the next one moves up.
+  - The application folders come from `LETTER_APPLICATIONS_DIR`.
+  - **A folder matches by the first word of the company's slug.** Folders shorten the company to one word, so
+    the spec's rule ("the slug prefixes a folder name") missed 7 vacancies of the pool whose company has a
+    folder. One of them was the very job of its folder (a company named like "Northwind Fund, Inc." and a
+    folder `northwind-ai-product-engineer`).
+    A company sharing only a first word is left out as well, which costs a vacancy, never a leak.
+  - On 2026-12-18 the pool held 61 vacancies, 20 of them with a folder (13 by the spec's rule).
+- **Each pair is judged right after it is written** (A1, B1, judge both, then A2, …). So a budget stop while
+  writing still leaves complete, judged pairs.
+- **A rerun continues.** The slots (`letters.jsonl`) and the judge's labels (`judgments.jsonl`) are kept in
+  the private dir.
+  - A rerun reuses a letter of the same model, prompt version and retrieval. The prompt version includes the
+    owner's rules, so new rules mean new letters.
+  - A label is reused for the same line text and cited passages.
+  - The eval can therefore span days under the eval's $1 share of the cap.
+- **The budget check before a letter is an estimate**: 1.5 times the costliest letter of that model so far,
+  or a prior of 40,000 input and 6,000 output tokens before the first. A letter is a dozen calls of unknown
+  size; the eval's share of the daily cap stays the hard stop. Judge calls use their upper bound, as in 19b.
+- **Failure classes.**
+  - Transient, retried once in the slot: `retries_exhausted`, `interrupted`, `truncated`.
+  - Stopping the eval and leaving the slot open: `daily_cap`, `out_of_credits`, `ledger`, and `internal` (a
+    bug or a database error: the run is recorded in its slot, the eval stops, and after the fix a rerun
+    writes the slot again).
+  - Lasting and reported: `refusal`, `provider_error`.
+  - A cancelled run leaves its slot open.
+  - A vacancy the agent refuses (no text) is reported, and its pair is skipped.
+  - **Once a slot fails for good, its pair is dropped.** The other letter is not written, or not judged if it
+    already exists, because the pair can never complete.
+- **The table covers complete pairs only**, for both models, so both columns rate the same vacancies. Letters
+  outside them are counted, not rated. A model's cost counts every run of its slots, failed attempts included.
+- **`--budget-usd` must be a positive, finite amount** (for the RAG eval and its judge check too): `nan`
+  would have disabled the budget stop.
+- **The judge sees each line alone** with its cited passages: no vacancy text, no other lines. A label then
+  holds for that line wherever it appears, so the final text and the first pass share labels. Reasoning
+  effort is low.
+- **Code labels the final text too.** A line citing a chunk the run never retrieved is labelled
+  `unsupported` without a call in the final text as well as the first pass, because an `invalid` run can keep
+  such a marker.
+- **The model rule's interval** is a paired bootstrap over vacancies. A model with a lower final rate,
+  shown by the interval excluding 0, wins. Otherwise the cheaper one per letter wins.
+- **The judge check.**
+  - "Most non-supported verdicts" counts the judge's `partly`, `unsupported` and `uncited_claim` lines.
+  - Code-labelled lines are neither on the sheet nor counted there; a letter with no judge line is not
+    picked.
+  - The answers are s, p, u, c and n.
+
 ### PR 19e — screening prep and streaming ⚠
 
 **Goal.** A run also writes the screening prep, and `POST /letters` streams the run to curl.

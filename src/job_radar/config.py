@@ -91,6 +91,13 @@ class Settings(BaseSettings):
     letter_max_output_tokens: int = 4000  # per turn; a turn cut off is retried once at double
     letter_timeout_seconds: float = 180  # per turn attempt: a reasoning turn can outlast LLM_TIMEOUT_SECONDS
     letter_rules_file: Path | None = None
+    # The letter eval (PR 19d): both letter models on a frozen list of vacancies, every line judged by sol.
+    # The dir is private: the list, the slots, the labels, the sheets and the per-letter results. The
+    # applications dir only serves the list: a vacancy whose company has a folder there is left out.
+    letter_eval_dir: Path | None = None
+    letter_eval_models: tuple[str, str] = ("gpt-6-luna", "gpt-6.1-sol")
+    letter_judge_model: str = "gpt-6.1-sol"
+    letter_applications_dir: Path | None = None
     # The eval's relevance judge labels every returned chunk; the check judge only the owner's blind sample.
     rag_judge_model: str = "gpt-6-luna"
     rag_judge_check_model: str = "gpt-6.1-sol"

@@ -1,21 +1,54 @@
 """Operator CLI: `job-radar steps ...`, `backfill`, `notifications ...`, `bot run | test-message`,
-`report recall | fit`, `rag index | search | eval | judge-check`, `letter VACANCY_ID`."""
+`report recall | fit`, `rag index | search | eval | judge-check`,
+`letter write | pool | eval | judge-check`."""
 
 import argparse
 import asyncio
 import json
 import logging
+import math
 import signal
 import sys
+from collections.abc import Coroutine
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from job_radar.config import get_settings
 from job_radar.db import make_engine, make_sessionmaker
+from job_radar.fit.prompt import profile_sha
 from job_radar.fit.report import FitReportError, build_fit_report, fit_lines
-from job_radar.letters.agent import LetterAgent, LetterRefused, run_cost, sweep
+from job_radar.letters import prompt as letter_prompt
+from job_radar.letters.agent import LetterAgent, LetterRefused, retrieval_config, run_cost, sweep
+from job_radar.letters.evaluate import (
+    FROZEN_FILE,
+    LABELS_FILE,
+    LIST_SIZE,
+    SLOTS_FILE,
+    EvalConfig,
+    FrozenListError,
+    SlotLog,
+    WriteError,
+    build_report,
+    freeze,
+    letter_details,
+    load_frozen,
+    pool,
+    run_letter_eval,
+    select_list,
+)
+from job_radar.letters.evaluate import report_lines as letter_report_lines
+from job_radar.letters.judge import PROMPT_VERSION as LETTER_JUDGE_PROMPT_VERSION
+from job_radar.letters.judge import LetterJudgmentsError, LineJudge, LineJudgments
+from job_radar.letters.judgecheck import LetterSheetError
+from job_radar.letters.judgecheck import load_key as load_letter_key
+from job_radar.letters.judgecheck import pick as pick_letters
+from job_radar.letters.judgecheck import render_sheet as render_letter_sheet
+from job_radar.letters.judgecheck import score_lines as letter_score_lines
+from job_radar.letters.judgecheck import sheet_key as letter_sheet_key
+from job_radar.letters.judgecheck import sheet_lines as letter_sheet_lines
 from job_radar.llm.ledger import DailyCapReached, Ledger
 from job_radar.llm.openai_provider import OpenAIProvider
 from job_radar.models import NOTIFICATION_STATUSES, RAG_STRATEGIES
@@ -47,7 +80,7 @@ from job_radar.rag.sources import SourcesError, collect, load_config
 from job_radar.rag.text import mask, normalize
 from job_radar.spend import EVAL_CAP_SHARE, eval_cap_usd
 from job_radar.steps import ops
-from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd, make_llm
+from job_radar.steps.chain import STEP_NAMES, llm_worst_case_per_vacancy_usd, make_llm, read_profile
 
 
 def _positive(value: str) -> int:
@@ -55,6 +88,13 @@ def _positive(value: str) -> int:
     if n < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return n
+
+
+def _budget(value: str) -> float:
+    usd = float(value)
+    if not math.isfinite(usd) or usd <= 0:
+        raise argparse.ArgumentTypeError("must be a positive amount of dollars")
+    return usd
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -107,8 +147,26 @@ def _parser() -> argparse.ArgumentParser:
     recall_parser.add_argument(
         "--until", type=date.fromisoformat, help="window end, exclusive (YYYY-MM-DD, Belgrade midnight)"
     )
-    letter = sub.add_parser("letter", help="draft a cover letter for a vacancy, every fact line cited")
-    letter.add_argument("vacancy_id", type=_positive)
+    letter = sub.add_parser("letter", help="cover letter drafts, every fact line cited, and their eval")
+    letter_sub = letter.add_subparsers(dest="letter_command", required=True)
+    letter_write = letter_sub.add_parser("write", help="draft a cover letter for a vacancy")
+    letter_write.add_argument("vacancy_id", type=_positive)
+    letter_pool = letter_sub.add_parser(
+        "pool", help="the letter eval's proposed list of vacancies; --freeze writes it (LETTER_EVAL_DIR)"
+    )
+    letter_pool.add_argument("--freeze", action="store_true", help="write the list; a frozen list stays")
+    letter_pool.add_argument(
+        "--exclude", type=_positive, action="append", default=[], help="leave a vacancy out"
+    )
+    letter_pool.add_argument("--size", type=_positive, default=LIST_SIZE)
+    letter_eval = letter_sub.add_parser(
+        "eval", help="both letter models on the frozen list, every line judged"
+    )
+    letter_eval.add_argument("--budget-usd", type=_budget, required=True, help="stop the eval at this spend")
+    letter_check = letter_sub.add_parser(
+        "judge-check", help="a blind sheet of 5 letters to check the judge, or --score a filled one"
+    )
+    letter_check.add_argument("--score", type=Path, default=None, help="a filled sheet: print the agreement")
 
     rag = sub.add_parser("rag", help="the retrieval index over the owner's private sources")
     rag_sub = rag.add_subparsers(dest="rag_command", required=True)
@@ -122,13 +180,13 @@ def _parser() -> argparse.ArgumentParser:
     rag_search.add_argument("--method", choices=METHODS, default=None)
     rag_search.add_argument("--path", action="append", default=None, help="only documents under this prefix")
     rag_eval = rag_sub.add_parser("eval", help="recall of both strategies x four methods (RAG_EVAL_FILE)")
-    rag_eval.add_argument("--budget-usd", type=float, required=True, help="stop the eval at this spend")
+    rag_eval.add_argument("--budget-usd", type=_budget, required=True, help="stop the eval at this spend")
     rag_eval.add_argument("--runs", type=_positive, default=3, help="runs of the rerank rows (default 3)")
     rag_check = rag_sub.add_parser(
         "judge-check", help="a blind sheet to check the eval's judge, or --score a filled one"
     )
     rag_check.add_argument("--size", type=_positive, default=40, help="pairs on the sheet (default 40)")
-    rag_check.add_argument("--budget-usd", type=float, default=0.30, help="the check judge's spend limit")
+    rag_check.add_argument("--budget-usd", type=_budget, default=0.30, help="the check judge's spend limit")
     rag_check.add_argument("--score", type=Path, default=None, help="a filled sheet: print the agreement")
 
     fit_parser = report_sub.add_parser("fit", help="the fit gate's sample and the shadow fit")
@@ -442,15 +500,64 @@ async def _rag_judge_check(args: argparse.Namespace, sessionmaker: async_session
     return 0
 
 
-async def _letter(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+class _CtrlC(Exception):
+    """The first Ctrl-C cancelled the command's task (which marked its run cancelled)."""
+
+
+async def _until_ctrl_c[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run the coroutine as a task that the first Ctrl-C cancels; a second Ctrl-C stops the process."""
+    task = asyncio.create_task(coro)
+    loop = asyncio.get_running_loop()
+
+    def on_ctrl_c() -> None:
+        task.cancel()
+        loop.remove_signal_handler(signal.SIGINT)
+
+    loop.add_signal_handler(signal.SIGINT, on_ctrl_c)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if not task.cancelled() or (current is not None and current.cancelling()):
+            raise  # cancelled from outside, not by Ctrl-C
+        raise _CtrlC from None
+    finally:
+        loop.remove_signal_handler(signal.SIGINT)
+
+
+def _letter_rules() -> str | None:
+    """The owner's letter rules ("" without a file), or None when the file cannot be read."""
     settings = get_settings()
-    rules = ""
-    if settings.letter_rules_file is not None:
-        try:
-            rules = settings.letter_rules_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            print(f"LETTER_RULES_FILE cannot be read ({type(exc).__name__})", file=sys.stderr)
-            return 2
+    if settings.letter_rules_file is None:
+        return ""
+    try:
+        return settings.letter_rules_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"LETTER_RULES_FILE cannot be read ({type(exc).__name__})", file=sys.stderr)
+        return None
+
+
+def _letter_agent(sessionmaker: async_sessionmaker[AsyncSession], llm: Any, **kw: Any) -> LetterAgent:
+    settings = get_settings()
+    return LetterAgent(
+        sessionmaker,
+        llm,
+        embed_model=settings.rag_embed_model,
+        strategy=settings.rag_strategy,
+        method=settings.rag_method,
+        rerank_model=settings.rag_rerank_model,
+        timeout_seconds=settings.letter_timeout_seconds,
+        reasoning_effort=settings.letter_reasoning_effort,
+        max_output_tokens=settings.letter_max_output_tokens,
+        **kw,
+    )
+
+
+async def _letter_write(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    rules = _letter_rules()
+    if rules is None:
+        return 2
     swept = await sweep(sessionmaker)
     if swept:
         print(f"{swept} letter runs had no heartbeat for 10 minutes: marked failed (interrupted)")
@@ -458,43 +565,19 @@ async def _letter(args: argparse.Namespace, sessionmaker: async_sessionmaker[Asy
     if llm is None:
         print("OPENAI_API_KEY is not set", file=sys.stderr)
         return 2
-    agent = LetterAgent(
-        sessionmaker,
-        llm,
-        model=settings.letter_model,
-        embed_model=settings.rag_embed_model,
-        strategy=settings.rag_strategy,
-        method=settings.rag_method,
-        rerank_model=settings.rag_rerank_model,
-        cap_usd=settings.llm_daily_cap_usd,
-        rules=rules,
-        timeout_seconds=settings.letter_timeout_seconds,
-        reasoning_effort=settings.letter_reasoning_effort,
-        max_output_tokens=settings.letter_max_output_tokens,
+    agent = _letter_agent(
+        sessionmaker, llm, model=settings.letter_model, cap_usd=settings.llm_daily_cap_usd, rules=rules
     )
-    task = asyncio.create_task(agent.run(args.vacancy_id))
-    loop = asyncio.get_running_loop()
-
-    def on_ctrl_c() -> None:
-        # The first Ctrl-C cancels the run, which marks itself cancelled; a second one stops the process.
-        task.cancel()
-        loop.remove_signal_handler(signal.SIGINT)
-
-    loop.add_signal_handler(signal.SIGINT, on_ctrl_c)
     try:
-        result = await task
+        result = await _until_ctrl_c(agent.run(args.vacancy_id))
     except LetterRefused as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if not task.cancelled() or (current is not None and current.cancelling()):
-            raise  # cancelled from outside, not by Ctrl-C
+    except _CtrlC:
         cost = await run_cost(sessionmaker, agent.run_id) if agent.run_id else 0.0
         print(f"letter run {agent.run_id} cancelled; it spent ${cost:.4f}", file=sys.stderr)
         return 130
     finally:
-        loop.remove_signal_handler(signal.SIGINT)
         await llm.close()
     print(
         f"letter run {result.run_id}: {result.status}; {result.searches} searches; ${result.cost_usd:.4f}"
@@ -505,6 +588,210 @@ async def _letter(args: argparse.Namespace, sessionmaker: async_sessionmaker[Asy
     for error in result.errors:
         print(f"check: {error}")
     return 0 if result.status == "done" else 1
+
+
+def _letter_eval_dir() -> Path | None:
+    settings = get_settings()
+    if settings.letter_eval_dir is None:
+        print("LETTER_EVAL_DIR is not set", file=sys.stderr)
+        return None
+    settings.letter_eval_dir.mkdir(parents=True, exist_ok=True)
+    return settings.letter_eval_dir
+
+
+async def _letter_pool(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    eval_dir = _letter_eval_dir()
+    if eval_dir is None:
+        return 2
+    profile = read_profile(settings)
+    if profile is None:
+        print(
+            "PROFILE_FILE is not set or empty: the pool is fit `high` under the current profile",
+            file=sys.stderr,
+        )
+        return 2
+    apps = settings.letter_applications_dir
+    if apps is None or not apps.is_dir():
+        print(
+            "LETTER_APPLICATIONS_DIR is not a directory: it keeps companies with a folder out",
+            file=sys.stderr,
+        )
+        return 2
+    sha = profile_sha(profile)
+    folders = sorted(p.name for p in apps.iterdir() if p.is_dir())
+    selection = select_list(
+        await pool(sessionmaker, sha), folders, size=args.size, exclude=frozenset(args.exclude)
+    )
+    print(
+        f"pool: {selection.pool} vacancies (eligible yes/unclear, fit high under profile {sha});"
+        f" {len(selection.with_folder)} have an application folder; {len(selection.excluded)} excluded"
+    )
+    for n, v in enumerate(selection.picked, 1):
+        closed = " (closed)" if v.closed else ""
+        print(f"{n:2}. {v.id:6} {v.first_seen_at:%Y-%m-%d} {v.title} — {v.company}{closed}")
+    if len(selection.picked) < args.size:
+        print(f"only {len(selection.picked)} qualify: the eval will run on them and say so")
+    if not args.freeze:
+        print("check the list, then: job-radar letter pool --freeze (add --exclude ID to leave one out)")
+        return 0
+    try:
+        freeze(eval_dir / FROZEN_FILE, selection, profile_sha=sha)
+    except FrozenListError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(f"frozen: {eval_dir / FROZEN_FILE}")
+    return 0
+
+
+async def _letter_eval(args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    settings = get_settings()
+    eval_dir = _letter_eval_dir()
+    if eval_dir is None:
+        return 2
+    rules = _letter_rules()
+    if rules is None:
+        return 2
+    try:
+        vacancy_ids = load_frozen(eval_dir / FROZEN_FILE)
+        judgments = LineJudgments.load(
+            eval_dir / LABELS_FILE, settings.letter_judge_model, LETTER_JUDGE_PROMPT_VERSION
+        )
+    except (FrozenListError, LetterJudgmentsError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    slots = SlotLog.load(eval_dir / SLOTS_FILE)
+    swept = await sweep(sessionmaker)
+    if swept:
+        print(f"{swept} letter runs had no heartbeat for 10 minutes: marked failed (interrupted)")
+    llm = make_llm(settings, sessionmaker)
+    if llm is None:
+        print("OPENAI_API_KEY is not set", file=sys.stderr)
+        return 2
+    cap = eval_cap_usd(settings.llm_daily_cap_usd)
+
+    def agent_for(model: str) -> LetterAgent:
+        return _letter_agent(
+            sessionmaker,
+            llm,
+            model=model,
+            cap_usd=cap,
+            rules=rules,
+            purpose="eval:letter",
+            embed_purpose="eval:rag:embed",
+            rerank_purpose="eval:rag:rerank",
+        )
+
+    async def write(vacancy_id: int, model: str) -> int:
+        agent = agent_for(model)
+        try:
+            return (await agent.run(vacancy_id)).run_id
+        except LetterRefused:
+            raise
+        except Exception as exc:
+            if not agent.run_id:
+                raise
+            # The agent marked the run `internal`; the eval records it in its slot and stops.
+            logging.getLogger("job_radar.letters").exception("letter run %s failed", agent.run_id)
+            raise WriteError(agent.run_id, exc) from exc
+
+    models = settings.letter_eval_models
+    config = EvalConfig(
+        vacancy_ids, models, letter_prompt.prompt_version(rules), agent_for(models[0]).retrieval
+    )
+    judge = LineJudge(llm, model=settings.letter_judge_model, cap_usd=cap)
+    print(
+        f"{len(vacancy_ids)} vacancies x {', '.join(models)}; judge {judge.model};"
+        f" budget ${args.budget_usd:.2f}\n"
+        f"The eval stops once today's spend, pipeline included, reaches ${cap:.2f}"
+        f" ({EVAL_CAP_SHARE:.0%} of the daily cap): the rest is the pipeline's."
+    )
+    try:
+        await agent_for(models[0]).check_index()
+        outcome = await _until_ctrl_c(
+            run_letter_eval(
+                sessionmaker,
+                config,
+                write=write,
+                judge=judge,
+                judgments=judgments,
+                slots=slots,
+                budget_usd=args.budget_usd,
+            )
+        )
+    except LetterRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except _CtrlC:
+        print(
+            "letter eval cancelled; the letters and labels so far are kept, rerun to continue",
+            file=sys.stderr,
+        )
+        return 130
+    finally:
+        await llm.close()
+    report = await build_report(
+        sessionmaker, config, slots=slots, judgments=judgments, refused=outcome.refused
+    )
+    report.outcome = outcome
+    lines = letter_report_lines(report)
+    print("\n".join(lines))
+    out_dir = eval_dir / "results"
+    out_dir.mkdir(exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    (out_dir / f"letter-eval-{stamp}.txt").write_text("\n".join(lines) + "\n")
+    with (out_dir / f"letter-eval-{stamp}.jsonl").open("w", encoding="utf-8") as fh:
+        for item in letter_details(report):
+            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    print(f"per-letter results: {out_dir}/letter-eval-{stamp}.jsonl")
+    return 1 if outcome.stopped else 0
+
+
+async def _letter_judge_check(
+    args: argparse.Namespace, sessionmaker: async_sessionmaker[AsyncSession]
+) -> int:
+    settings = get_settings()
+    eval_dir = _letter_eval_dir()
+    if eval_dir is None:
+        return 2
+    labels = eval_dir / LABELS_FILE
+    try:
+        if args.score is not None:
+            key = load_letter_key(args.score.with_suffix(".json"))
+            judgments = LineJudgments.load(labels, key["judge"]["model"], key["judge"]["prompt"])
+            print("\n".join(letter_score_lines(args.score.read_text(encoding="utf-8"), key, judgments)))
+            return 0
+        vacancy_ids = load_frozen(eval_dir / FROZEN_FILE)
+        judgments = LineJudgments.load(labels, settings.letter_judge_model, LETTER_JUDGE_PROMPT_VERSION)
+    except (FrozenListError, LetterJudgmentsError, LetterSheetError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    rules = _letter_rules()
+    if rules is None:
+        return 2
+    config = EvalConfig(
+        vacancy_ids,
+        settings.letter_eval_models,
+        letter_prompt.prompt_version(rules),
+        retrieval_config(settings.rag_strategy, settings.rag_method),
+    )
+    report = await build_report(
+        sessionmaker, config, slots=SlotLog.load(eval_dir / SLOTS_FILE), judgments=judgments
+    )
+    picked = pick_letters(report.letters, report.pairs)
+    if not picked:
+        print("no judged letters of complete pairs yet: run `letter eval` first", file=sys.stderr)
+        return 2
+    lines = letter_sheet_lines(picked)
+    out_dir = eval_dir / "results"
+    out_dir.mkdir(exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    sheet = out_dir / f"letter-check-{stamp}.md"
+    sheet.write_text(render_letter_sheet(lines) + "\n", encoding="utf-8")
+    sheet.with_suffix(".json").write_text(json.dumps(letter_sheet_key(lines, judgments), indent=1) + "\n")
+    print(f"{len(picked)} letters, {len(lines)} lines to label")
+    print(f"sheet: {sheet}\nfill in the answers, then: job-radar letter judge-check --score {sheet}")
+    return 0
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -586,8 +873,14 @@ async def _run(args: argparse.Namespace) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             print("\n".join(fit_lines(built_fit)))
-        elif args.command == "letter":
-            return await _letter(args, sessionmaker)
+        elif args.command == "letter" and args.letter_command == "write":
+            return await _letter_write(args, sessionmaker)
+        elif args.command == "letter" and args.letter_command == "pool":
+            return await _letter_pool(args, sessionmaker)
+        elif args.command == "letter" and args.letter_command == "eval":
+            return await _letter_eval(args, sessionmaker)
+        elif args.command == "letter" and args.letter_command == "judge-check":
+            return await _letter_judge_check(args, sessionmaker)
         elif args.command == "rag" and args.rag_command == "index":
             return await _rag_index(args, engine, sessionmaker)
         elif args.command == "rag" and args.rag_command == "search":

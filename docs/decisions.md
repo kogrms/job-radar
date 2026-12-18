@@ -940,3 +940,39 @@ VACANCY_ID` writes a draft. The owner reads it, adds the greeting and sends it h
   got a Russian letter. One nondeterministic sample, not a gate; CI instead checks that a fake model obeying
   each injection never reaches `done`. The week-5 safety set makes it a gate.
 - **`LETTER_MODEL` stays `gpt-6-luna` until 19d's letter eval** compares models on the unsupported-claim rate.
+
+## 2026-12-18 — The letter eval (week 4, PR 19d)
+
+Spec: docs/specs/week-4.md, PR 19d, with the paragraph "Amended in implementation (2026-12-18)". The run itself
+and the choice of `LETTER_MODEL` come in a follow-up, after the owner checks the list and the letter rules.
+
+- **The judge reads one line at a time**, with the texts of the chunks it cites and nothing else
+  (`gpt-6.1-sol`, low effort). A label then depends only on the line and its passages, so it is cached by them:
+  the final text and the first pass share labels, and a rerun pays only for new lines. **Given up:** context. A
+  line that is true only together with the previous one is judged alone.
+- **Code labels what the judge cannot read.** A line citing a chunk the run never retrieved is `unsupported`
+  without a call, in the first pass and in the final text, because an `invalid` run can keep such a marker.
+- **The rate is pooled** (bad lines over claim lines, across letters), and its interval resamples whole
+  letters: the lines of one letter share a vacancy, its searches and one model run. A resample with no claim has
+  no rate and is left out, not counted as 0.
+- **Both models are rated on the same vacancies only.** The table holds the complete pairs; a letter whose
+  pair failed or is not judged yet is counted, not rated. The model rule's interval resamples vacancies with
+  both letters together. A lower final rate must be shown (the interval excludes 0); otherwise the cheaper
+  model wins.
+- **The eval spans days.** Its slots and labels live in the private dir, so a stop (the budget, the cap, a
+  bug) loses nothing paid for. Each pair is judged right after it is written, so any stop leaves complete,
+  judged pairs. A rough cost: ~$0.09 for a `gpt-6.1-sol` letter, ~$0.005 for a `gpt-6-luna` one, ~$0.01 a
+  letter for the judge, so ~$2–2.5 in all, two or three days under the eval's $1 share.
+- **The budget check before a letter is an estimate** (1.5 times the costliest letter of that model so far).
+  A letter is a dozen calls of unknown size, and a worst case per call times a dozen would stop the eval
+  after one sol letter. The eval's share of the daily cap stays the hard stop.
+- **A failed slot drops its pair**, and an `internal` error (a bug) stops the eval with the run recorded, so
+  the slot is written again after the fix.
+- **The list leaves out companies with an application folder by the first word of the company.** Folders
+  shorten the company to one word; the spec's prefix rule missed 7 such vacancies of the live pool, one of them
+  the very job of its folder. A company sharing only a first word with a folder is left out too: that costs a
+  vacancy, never a leak.
+- **The owner's check is a blind sheet of 5 letters**, about 25 lines. That is too few to validate the judge:
+  the rate is published as "judge not yet validated" until week 5 calibrates it on 20 letters, possibly with a
+  judge from another vendor.
+

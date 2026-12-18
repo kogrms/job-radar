@@ -37,6 +37,7 @@ the review) are not escapes.
 | 2026-12-17 | 19b retrieval and its eval | Sonnet 5.5 | 7 groups (20 surviving mutants in one) | 3 | 1 | 3 | 0 | 0 known |
 | 2026-12-17 | 19b rework: judge, labels, blind check | Sonnet 5.5 | 8 groups (8 surviving mutants in one) | 2 | 1 | 5 | 0 | 0 known |
 | 2026-12-17 | 19c the letter agent | Sonnet 5.5 | 9 groups (11 surviving mutants in one) | 4 | 1 | 3 | 1 | 0 known |
+| 2026-12-18 | 19d the judge and the letter eval | Sonnet 5.5 | 7 groups (8 surviving mutants in one) | 2 | 1 | 4 | 0 | 0 known |
 
 Caveat: "0 known" escapes because nobody was looking until 2026-11-16. From now on every later-found defect in
 reviewed code is logged here against the review that passed it. All four reviews used one model family, the
@@ -1048,3 +1049,32 @@ the loop, the turn's retries, the provider and the CLI cap, 60 killed. The survi
 the lost-run stop in the search record changes nothing observable, because the next heartbeat (before any
 spend) stops the run anyway. Full suite: 1,021 passed, 1 skipped (the live smoke test). Injection smoke test against `gpt-6-luna`: 5 of 5
 passed, $0.0028 (decisions.md).
+
+## 2026-12-18 — PR 19d review (the judge and the letter eval; reviewer: Claude Sonnet 5.5, pr-reviewer)
+
+Nothing blocking. The rate arithmetic, both bootstraps, the model rule, the pair-only table, the label keys,
+the judge prompt's delimiting and the blind sheet held. The reviewer ran the letter tests and 49 mutants in its
+own copy with its own database (`job_radar_rev19d_test`), with no LLM call, while the implementer's mutation
+check had `job_radar_test`: the rule from 19c, applied.
+
+| # | Finding | Verdict | Resolution |
+|---|---|---|---|
+| 1 | An exception from the writer (the agent re-raises after marking the run `internal`) ended the eval with a traceback, and the run never reached the slot file: every rerun would write and pay for it again | **Real** | The CLI's writer raises `WriteError` with the run id; the eval records the run in its slot and stops. `internal` joined the stop classes: after the fix, a rerun writes the slot again; tested |
+| 2 | After one slot of a pair failed for good, the other letter was still written and judged, though the pair could never complete | **Real** | The pair is dropped: the other letter is not written, or not judged if it exists, and its slot is not counted as open; tested |
+| 3 | `--budget-usd nan` disabled the budget stop (every comparison with nan is false) | NIT | Budgets must be positive and finite, for the RAG eval and its check too; tested |
+| 4 | A model's cost summed only the winning run of each slot, so failed attempts were free and the cost tiebreak favoured the model that fails more | NIT | Cost counts every run of the slot; tested |
+| 5 | The judge check ranked letters by bad lines including code-labelled ones, which the sheet does not show; a letter could even have no sheet line | NIT | Only the judge's lines count, and a letter without one is not picked; tested |
+| 6 | The stop message can carry a provider error's text | Kept | It goes to the terminal and the private dir only, never to a tracked file |
+| 7 | 8 surviving mutants: the upper percentile index, the `< 0` boundary of the model rule, the 1.5 margin, the A side of the judged-pair check, a ledger error while judging, the judge/labels guard, the estimate from earlier runs, the judge batch size (4 more were cosmetic or equivalent) | Test gap | A test each; the spent-before-the-run case is pinned too |
+
+**Caught before the review, by the implementer:** the spec's folder rule ("the company's slug prefixes a folder
+name") missed 7 vacancies of the live pool whose company has an application folder, among them the very job of
+its folder. Seen while previewing the proposed list; the rule now compares first words (spec amendment).
+
+Mutation check of the implementer, alone on the test database, baseline first: 34 mutants over the rate, the
+bootstraps, the model rule, the run, the slot states, the judge and the sheet, 30 killed. The 4 survivors (both
+percentile cuts, the 1.5 margin hidden by float rounding at the boundary, a letter with exactly one claim) got
+tests, and the new folder rule got one more mutant. After the review fixes, 18 more mutants over the reviewer's
+survivors and the new code: all killed, one after its test was rebuilt (a tie in the worst-letter ranking hid
+the rule).
+

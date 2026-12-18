@@ -45,6 +45,7 @@ log = logging.getLogger(__name__)
 
 STALE_AFTER = timedelta(minutes=10)
 PURPOSE = "letter"
+K = 5  # passages per search
 NO_SEARCHES_LEFT = "error: no searches left; write the letter now"
 
 
@@ -68,6 +69,10 @@ class LetterResult:
     error: str | None
     cost_usd: float
     searches: int
+
+
+def retrieval_config(strategy: str, method: str, k: int = K) -> dict[str, Any]:
+    return {"strategy": strategy, "method": method, "k": k}
 
 
 async def sweep(sessionmaker: async_sessionmaker[AsyncSession]) -> int:
@@ -113,8 +118,12 @@ class LetterAgent:
     timeout_seconds: float = 180
     reasoning_effort: str | None = "medium"
     max_output_tokens: int = 4000
-    k: int = 5
+    k: int = K
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    # Ledger purposes; the letter eval tags its runs `eval:` (PR 19d).
+    purpose: str = PURPOSE
+    embed_purpose: str = "rag:embed"
+    rerank_purpose: str = "rag:rerank"
     # per run
     run_id: int = field(default=0, init=False)  # set once the run row exists (0 before)
     _searches: int = field(default=0, init=False)
@@ -123,7 +132,7 @@ class LetterAgent:
         """One letter for the vacancy. Raises LetterRefused before any call; CancelledError (Ctrl-C) after
         marking the run `cancelled`."""
         vacancy = await self._vacancy(vacancy_id)
-        await self._check_index()
+        await self.check_index()
         instructions = prompt.instructions_with(self.rules)
         version = prompt.prompt_version(self.rules)
         run_id = await self._start(vacancy_id, version)
@@ -156,7 +165,13 @@ class LetterAgent:
             raise LetterRefused(f"vacancy {vacancy_id} has no text")
         return vacancy
 
-    async def _check_index(self) -> None:
+    @property
+    def retrieval(self) -> dict[str, Any]:
+        """What the run row stores as its retrieval: the letter eval matches its slots on it."""
+        return retrieval_config(self.strategy, self.method, self.k)
+
+    async def check_index(self) -> None:
+        """Raises LetterRefused when the index has no chunks of the strategy or a chunk lacks a vector."""
         async with self.sessionmaker() as session:
             chunks = await session.scalar(
                 select(func.count()).select_from(RagChunk).where(RagChunk.strategy == self.strategy)
@@ -178,7 +193,7 @@ class LetterAgent:
                 status="running",
                 model=self.model,
                 prompt_version=version,
-                retrieval={"strategy": self.strategy, "method": self.method, "k": self.k},
+                retrieval=self.retrieval,
             )
             session.add(run)
             await session.flush()
@@ -191,6 +206,7 @@ class LetterAgent:
             model=self.embed_model,
             cap_usd=self.cap_usd,
             letter_run_id=run_id,
+            purpose=self.embed_purpose,
         )
 
     async def _heartbeat(self, run_id: int) -> None:
@@ -220,9 +236,15 @@ class LetterAgent:
         self, run_id: int, vacancy: Vacancy, instructions: str, version: str
     ) -> tuple[str, list[str]] | None:
         """Returns the stored text and its check errors (empty when it passed); None when the run failed."""
-        tags = CallTags(PURPOSE, vacancy_id=vacancy.id, letter_run_id=run_id)
+        tags = CallTags(self.purpose, vacancy_id=vacancy.id, letter_run_id=run_id)
         embedder = self._embedder(run_id)
-        reranker = LLMReranker(self.llm, model=self.rerank_model, cap_usd=self.cap_usd, letter_run_id=run_id)
+        reranker = LLMReranker(
+            self.llm,
+            model=self.rerank_model,
+            cap_usd=self.cap_usd,
+            letter_run_id=run_id,
+            purpose=self.rerank_purpose,
+        )
         retriever = Retriever(
             self.sessionmaker,
             embedder,
